@@ -1,20 +1,20 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useStore } from '../context/StoreContext';
 import { 
   X, 
   Plus, 
   Sparkles, 
-  Image as ImageIcon, 
   Check, 
   Upload, 
   Link as LinkIcon, 
   Trash2, 
   Camera, 
   AlertCircle,
-  FileImage,
   RefreshCw,
   Hash,
-  Boxes
+  Boxes,
+  SwitchCamera,
+  VideoOff
 } from 'lucide-react';
 
 interface NewProductModalProps {
@@ -22,7 +22,7 @@ interface NewProductModalProps {
   onClose: () => void;
 }
 
-type ImageMode = 'upload' | 'url' | 'presets';
+type ImageMode = 'upload' | 'camera' | 'url' | 'presets';
 
 export interface SizeStockItem {
   size: string;
@@ -70,7 +70,18 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   const [imageError, setImageError] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
 
+  // Direct camera capture state
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [isCameraStarting, setIsCameraStarting] = useState(false);
+  const [isCameraActive, setIsCameraActive] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [hasCapturedPhoto, setHasCapturedPhoto] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const nativeCameraInputRef = useRef<HTMLInputElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const isCameraDesiredRef = useRef<boolean>(false);
 
   const availableImages = [
     { label: 'Robe Soie Émeraude & Or', path: '/src/assets/images/fashion_robe_soie_1792167170521.jpg' },
@@ -186,14 +197,186 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     img.src = urlInput.trim();
   };
 
+  const stopCameraStream = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setIsCameraActive(false);
+    setIsCameraStarting(false);
+  }, []);
+
+  const startCameraStream = useCallback(async (preferredFacing: 'environment' | 'user' = facingMode) => {
+    stopCameraStream();
+    setCameraError(null);
+    setImageError(null);
+    setHasCapturedPhoto(false);
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraError(
+        "La caméra en direct n'est pas disponible sur ce navigateur. Utilisez l'appareil photo natif ou l'importation de fichier."
+      );
+      return;
+    }
+
+    setIsCameraStarting(true);
+    try {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: preferredFacing },
+            width: { ideal: 1280 },
+            height: { ideal: 960 },
+          },
+          audio: false,
+        });
+      } catch (constraintErr: any) {
+        if (
+          constraintErr?.name === 'OverconstrainedError' ||
+          constraintErr?.name === 'ConstraintNotSatisfiedError'
+        ) {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+        } else {
+          throw constraintErr;
+        }
+      }
+
+      if (!isCameraDesiredRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
+      }
+      setIsCameraActive(true);
+    } catch (err: any) {
+      if (!isCameraDesiredRef.current) return;
+      const errName = err?.name || '';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        setCameraError(
+          "Accès à la caméra refusé. Autorisez la caméra dans votre navigateur ou utilisez l'appareil photo natif ci-dessous."
+        );
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setCameraError(
+          "Aucune caméra détectée sur cet appareil. Vous pouvez importer une photo ou utiliser un lien URL."
+        );
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        setCameraError(
+          "La caméra est déjà utilisée par une autre application. Fermez-la puis réessayez."
+        );
+      } else {
+        setCameraError(
+          "Impossible de démarrer la caméra en direct. Utilisez l'appareil photo natif ou importez une photo."
+        );
+      }
+    } finally {
+      setIsCameraStarting(false);
+    }
+  }, [facingMode, stopCameraStream]);
+
+  useEffect(() => {
+    if (!isOpen || imageMode !== 'camera') {
+      isCameraDesiredRef.current = false;
+      stopCameraStream();
+      return;
+    }
+    if (!hasCapturedPhoto) {
+      isCameraDesiredRef.current = true;
+      startCameraStream(facingMode);
+    } else {
+      isCameraDesiredRef.current = false;
+    }
+    return () => {
+      isCameraDesiredRef.current = false;
+      stopCameraStream();
+    };
+  }, [isOpen, imageMode, facingMode, hasCapturedPhoto, startCameraStream, stopCameraStream]);
+
+  const handleCapturePhoto = () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setCameraError("Le flux vidéo n'est pas encore prêt. Patientez une seconde et réessayez.");
+      return;
+    }
+
+    const MAX_WIDTH = 900;
+    const MAX_HEIGHT = 900;
+    let width = video.videoWidth;
+    let height = video.videoHeight;
+
+    if (width > height) {
+      if (width > MAX_WIDTH) {
+        height = Math.round((height * MAX_WIDTH) / width);
+        width = MAX_WIDTH;
+      }
+    } else {
+      if (height > MAX_HEIGHT) {
+        width = Math.round((width * MAX_HEIGHT) / height);
+        height = MAX_HEIGHT;
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      setCameraError("Impossible de capturer l'image depuis le flux vidéo.");
+      return;
+    }
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(video, 0, 0, width, height);
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const approximateSizeKb = Math.round((dataUrl.length * (3 / 4)) / 1024);
+    const now = new Date();
+    const timeLabel = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+
+    setSelectedImage(dataUrl);
+    setCustomPhotoName(`Photo caméra · ${timeLabel}`);
+    setCustomPhotoSize(`~${approximateSizeKb} Ko optimisé`);
+    setImageError(null);
+    setHasCapturedPhoto(true);
+    stopCameraStream();
+  };
+
+  const handleSwitchCamera = () => {
+    const nextFacing = facingMode === 'environment' ? 'user' : 'environment';
+    setFacingMode(nextFacing);
+    setHasCapturedPhoto(false);
+  };
+
+  const handleRetakePhoto = () => {
+    setHasCapturedPhoto(false);
+    setCameraError(null);
+  };
+
   const handleResetImage = () => {
+    stopCameraStream();
     setSelectedImage(availableImages[0].path);
     setCustomPhotoName(null);
     setCustomPhotoSize(null);
     setUrlInput('');
     setImageError(null);
+    setCameraError(null);
+    setHasCapturedPhoto(false);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
+    }
+    if (nativeCameraInputRef.current) {
+      nativeCameraInputRef.current.value = '';
     }
   };
 
@@ -298,6 +481,10 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
       imageUrl: selectedImage || availableImages[0].path,
     });
 
+    setName('');
+    setDescription('');
+    handleResetImage();
+    setImageMode('upload');
     onClose();
   };
 
@@ -613,33 +800,48 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
           </div>
 
           {/* ======================================================== */}
-          {/* PHOTO DU VÊTEMENT (Import local, Lien web, Modèles)      */}
+          {/* PHOTO DU VÊTEMENT (Caméra directe, Import local, URL, Modèles) */}
           {/* ======================================================== */}
           <div className="pt-2 border-t border-neutral-200/80">
-            <div className="flex items-center justify-between mb-2">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2.5">
               <label className="block font-bold text-neutral-900 text-xs flex items-center gap-1.5">
                 <Camera className="w-4 h-4 text-blue-600" />
                 <span>Photo du vêtement *</span>
               </label>
 
               {/* Source tabs */}
-              <div className="flex items-center bg-neutral-100 p-0.5 rounded-lg text-[11px] font-medium">
+              <div className="flex items-center bg-neutral-100 p-0.5 rounded-lg text-[11px] font-medium overflow-x-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHasCapturedPhoto(false);
+                    setImageMode('camera');
+                  }}
+                  className={`px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
+                    imageMode === 'camera'
+                      ? 'bg-white text-blue-700 font-semibold shadow-2xs'
+                      : 'text-neutral-600 hover:text-neutral-900'
+                  }`}
+                >
+                  <Camera className="w-3 h-3" />
+                  <span>Prendre photo</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setImageMode('upload')}
-                  className={`px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
                     imageMode === 'upload'
                       ? 'bg-white text-blue-700 font-semibold shadow-2xs'
                       : 'text-neutral-600 hover:text-neutral-900'
                   }`}
                 >
                   <Upload className="w-3 h-3" />
-                  <span>Importer photo</span>
+                  <span>Importer</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setImageMode('url')}
-                  className={`px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
                     imageMode === 'url'
                       ? 'bg-white text-blue-700 font-semibold shadow-2xs'
                       : 'text-neutral-600 hover:text-neutral-900'
@@ -651,7 +853,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setImageMode('presets')}
-                  className={`px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 cursor-pointer ${
+                  className={`px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
                     imageMode === 'presets'
                       ? 'bg-white text-blue-700 font-semibold shadow-2xs'
                       : 'text-neutral-600 hover:text-neutral-900'
@@ -663,6 +865,26 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
               </div>
             </div>
 
+            {/* Hidden file & native camera inputs */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png, image/jpeg, image/webp, image/gif, image/heic, image/*"
+              onChange={handleFileInputChange}
+              className="hidden"
+            />
+            <input
+              ref={nativeCameraInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={(e) => {
+                handleFileInputChange(e);
+                setHasCapturedPhoto(true);
+              }}
+              className="hidden"
+            />
+
             {/* Error Message if any */}
             {imageError && (
               <div className="mb-3 p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-xs flex items-center gap-2">
@@ -671,17 +893,132 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
               </div>
             )}
 
+            {/* TAB 0: PRENDRE PHOTO EN DIRECT AVEC LA CAMÉRA */}
+            {imageMode === 'camera' && (
+              <div className="space-y-3">
+                {hasCapturedPhoto && isCustomUploaded ? (
+                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-3 space-y-3">
+                    <div className="relative rounded-xl overflow-hidden bg-slate-950 aspect-[4/3] max-h-64 mx-auto border border-emerald-200">
+                      <img
+                        src={selectedImage}
+                        alt="Photo capturée de l'article"
+                        className="w-full h-full object-contain"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-emerald-800 font-semibold text-xs">
+                        <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>Photo capturée et prête pour le stock</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleRetakePhoto}
+                          className="px-3 py-1.5 rounded-lg bg-white border border-neutral-200 hover:bg-neutral-50 text-neutral-800 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Reprendre la photo</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : cameraError ? (
+                  <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4 text-center space-y-3">
+                    <div className="w-10 h-10 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
+                      <VideoOff className="w-5 h-5" />
+                    </div>
+                    <div className="space-y-1 max-w-md mx-auto">
+                      <p className="font-bold text-neutral-900 text-xs">Caméra en direct indisponible</p>
+                      <p className="text-[11px] text-neutral-700">{cameraError}</p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => startCameraStream(facingMode)}
+                        className="px-3 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Réessayer la caméra</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => nativeCameraInputRef.current?.click()}
+                        className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>Appareil photo natif</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImageMode('upload');
+                          fileInputRef.current?.click();
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-white border border-neutral-200 hover:bg-neutral-50 text-neutral-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Choisir un fichier</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-2xl border border-neutral-200 bg-neutral-950 overflow-hidden">
+                    <div className="relative aspect-[4/3] max-h-64 w-full bg-slate-950 flex items-center justify-center overflow-hidden">
+                      <video
+                        ref={videoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className={`w-full h-full object-cover ${facingMode === 'user' ? 'scale-x-[-1]' : ''}`}
+                      />
+                      {isCameraStarting && (
+                        <div className="absolute inset-0 bg-slate-950/80 flex flex-col items-center justify-center gap-2 text-white">
+                          <RefreshCw className="w-5 h-5 animate-spin text-blue-400" />
+                          <span className="text-xs font-medium">Activation de la caméra...</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="p-3 bg-neutral-900 border-t border-neutral-800 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleSwitchCamera}
+                          disabled={isCameraStarting}
+                          className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                          title="Basculer entre caméra arrière et avant"
+                        >
+                          <SwitchCamera className="w-3.5 h-3.5" />
+                          <span>{facingMode === 'environment' ? 'Caméra arrière' : 'Caméra avant'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => nativeCameraInputRef.current?.click()}
+                          className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                          title="Ouvrir l'application appareil photo du téléphone"
+                        >
+                          Appareil natif
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleCapturePhoto}
+                        disabled={!isCameraActive || isCameraStarting}
+                        className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:bg-neutral-700 disabled:text-neutral-400 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                      >
+                        <Camera className="w-4 h-4" />
+                        <span>Prendre la photo</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* TAB 1: UPLOAD DEPUIS L'APPAREIL / SMARTPHONE / ORDINATEUR */}
             {imageMode === 'upload' && (
               <div className="space-y-3">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/png, image/jpeg, image/webp, image/gif, image/heic, image/*"
-                  onChange={handleFileInputChange}
-                  className="hidden"
-                />
-
                 <div
                   onDragOver={(e) => {
                     e.preventDefault();
@@ -711,12 +1048,26 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                         Cliquez pour choisir une photo ou glissez-déposez ici
                       </p>
                       <p className="text-[11px] text-neutral-500">
-                        Compatible appareil photo smartphone, JPG, PNG, WebP
+                        Formats acceptés : JPG, PNG, WebP ou capture directe caméra
                       </p>
-                      <span className="mt-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white font-semibold text-[11px] shadow-2xs">
-                        <Camera className="w-3.5 h-3.5" />
-                        Parcourir vos photos
-                      </span>
+                      <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white font-semibold text-[11px] shadow-2xs whitespace-nowrap shrink-0">
+                          <Upload className="w-3.5 h-3.5" />
+                          Parcourir vos photos
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setHasCapturedPhoto(false);
+                            setImageMode('camera');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-[11px] shadow-2xs whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          Prendre une photo
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -740,13 +1091,13 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                   <button
                     type="button"
                     onClick={handleApplyUrl}
-                    className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold cursor-pointer transition-colors"
+                    className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0"
                   >
                     Valider
                   </button>
                 </div>
                 <p className="text-[10px] text-neutral-500">
-                  Collez un lien d'image direct hébergé en ligne (Unsplash, Pinterest, Cloud, etc.).
+                  Collez un lien d&apos;image direct hébergé en ligne.
                 </p>
               </div>
             )}
