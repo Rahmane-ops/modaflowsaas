@@ -702,8 +702,6 @@ export const SuperAdminUsers: React.FC = () => {
                     <option value="stock_manager">Gestionnaire de Stock</option>
                     <option value="accountant">Comptable</option>
                     <option value="delivery">Livreur</option>
-                    <option value="platform_admin">Admin Plateforme</option>
-                    <option value="superadmin">Super Admin (Plein Pouvoir)</option>
                   </select>
                 </div>
 
@@ -875,8 +873,6 @@ export const SuperAdminUsers: React.FC = () => {
                     <option value="stock_manager">Gestionnaire de Stock</option>
                     <option value="accountant">Comptable</option>
                     <option value="delivery">Livreur</option>
-                    <option value="platform_admin">Admin Plateforme</option>
-                    <option value="superadmin">Super Admin (Plein Pouvoir)</option>
                   </select>
                 </div>
 

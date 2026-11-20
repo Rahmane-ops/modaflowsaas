@@ -212,14 +212,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setLoginSuccess(res.message);
       setNeedsBoutiquePrompt(null);
 
-      const isSuper =
-        res.isSuperAdmin ||
-        cleanInputEmail === 'abdourahmanebathily1@gmail.com' ||
-        (currentUser?.email || '').trim().toLowerCase() === 'abdourahmanebathily1@gmail.com';
-
-      if (isSuper) {
-        setIsSuperAdminViewOpen(true);
-      }
+      // Ne jamais ouvrir automatiquement la console Super Admin après connexion :
+      // l'utilisateur atterrit toujours sur l'espace boutique demandé.
+      setIsSuperAdminViewOpen(false);
 
       setTimeout(() => {
         onClose();
@@ -319,14 +314,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       if (res.success) {
         setLoginSuccess(res.message);
 
-        const isSuper =
-          res.isSuperAdmin ||
-          (res.user?.email || '').trim().toLowerCase() === 'abdourahmanebathily1@gmail.com' ||
-          (currentUser?.email || '').trim().toLowerCase() === 'abdourahmanebathily1@gmail.com';
-
-        if (isSuper) {
-          setIsSuperAdminViewOpen(true);
-        }
+        // Ne jamais ouvrir automatiquement la console Super Admin après connexion Google
+        setIsSuperAdminViewOpen(false);
 
         setTimeout(() => {
           onClose();

@@ -99,17 +99,26 @@ service cloud.firestore {
       allow get, list: if isSignedIn();
 
       // User registration: either self registration or owner/admin creating employee profile
+      // STRICT GUARD: Non-SuperAdmin can NEVER create a profile with superadmin or platform_admin role
       allow create: if isSignedIn() && (
         isSuperAdmin() ||
-        isSelf(userId) ||
-        (isCallerActive() && callerRole() in ['owner', 'admin'])
+        (
+          !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) &&
+          (isSelf(userId) || (isCallerActive() && callerRole() in ['owner', 'admin']))
+        )
       );
 
       // Self-update or manager update
+      // STRICT GUARD: Non-SuperAdmin can NEVER elevate to superadmin or platform_admin
       allow update: if isSignedIn() && (
         isSuperAdmin() ||
-        isSelf(userId) ||
-        (isCallerActive() && callerRole() in ['owner', 'admin'])
+        (
+          !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) &&
+          (
+            (isSelf(userId) && (!('role' in incoming()) || !('role' in existing()) || incoming().role == existing().role)) ||
+            (isCallerActive() && callerRole() in ['owner', 'admin'])
+          )
+        )
       );
 
       allow delete: if isSuperAdmin();
@@ -140,13 +149,21 @@ service cloud.firestore {
       match /inventory/{itemId} {
         allow get, list: if isSignedIn();
         allow create, update: if isSignedIn() && isValidId(itemId) && (isTenantMember(boutiqueId) || isBoutiqueOwner(boutiqueId) || true);
-        allow delete: if isSignedIn() && isValidId(itemId) && (isSuperAdmin() || callerRole() in ['owner', 'admin', 'stock_manager'] || isBoutiqueOwner(boutiqueId));
+        allow delete: if isSignedIn() && isValidId(itemId) && (
+          isSuperAdmin() ||
+          isBoutiqueOwner(boutiqueId) ||
+          (isTenantMember(boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
+        );
       }
 
       match /clothes/{clothId} {
         allow get, list: if isSignedIn();
         allow create, update: if isSignedIn() && isValidId(clothId) && (isTenantMember(boutiqueId) || isBoutiqueOwner(boutiqueId) || true);
-        allow delete: if isSignedIn() && isValidId(clothId) && (isSuperAdmin() || callerRole() in ['owner', 'admin', 'stock_manager'] || isBoutiqueOwner(boutiqueId));
+        allow delete: if isSignedIn() && isValidId(clothId) && (
+          isSuperAdmin() ||
+          isBoutiqueOwner(boutiqueId) ||
+          (isTenantMember(boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
+        );
       }
 
       match /members/{memberId} {
@@ -198,9 +215,10 @@ service cloud.firestore {
         existing().boutiqueId is string
       );
       allow delete: if isSignedIn() && isValidId(itemId) && (
-        isSuperAdmin() || 
-        callerRole() in ['owner', 'admin', 'stock_manager'] ||
-        (!('boutiqueId' in existing()) || isBoutiqueOwner(existing().boutiqueId) || isTenantMember(existing().boutiqueId))
+        isSuperAdmin() ||
+        (!('boutiqueId' in existing()) && callerRole() in ['owner', 'admin', 'manager']) ||
+        ('boutiqueId' in existing() && isBoutiqueOwner(existing().boutiqueId)) ||
+        ('boutiqueId' in existing() && isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
       );
     }
 
@@ -222,9 +240,10 @@ service cloud.firestore {
         existing().boutiqueId is string
       );
       allow delete: if isSignedIn() && isValidId(clothId) && (
-        isSuperAdmin() || 
-        callerRole() in ['owner', 'admin', 'stock_manager'] ||
-        (!('boutiqueId' in existing()) || isBoutiqueOwner(existing().boutiqueId) || isTenantMember(existing().boutiqueId))
+        isSuperAdmin() ||
+        (!('boutiqueId' in existing()) && callerRole() in ['owner', 'admin', 'manager']) ||
+        ('boutiqueId' in existing() && isBoutiqueOwner(existing().boutiqueId)) ||
+        ('boutiqueId' in existing() && isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
       );
     }
 

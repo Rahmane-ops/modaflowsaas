@@ -422,7 +422,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
 
           {/* Section: SUPER ADMIN SOUVERAIN (Strictement réservé) */}
-          {isSuperAdmin && (
+          {isSuperAdmin && (currentUser?.email || '').trim().toLowerCase() === 'abdourahmanebathily1@gmail.com' && (
             <div className="pt-2">
               <p className="px-2.5 text-[10px] font-bold text-amber-700 uppercase tracking-wider mb-1 flex items-center gap-1">
                 <span>⚡</span>
@@ -498,7 +498,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <span>Mon Compte & Mot de passe</span>
                   </button>
 
-                  {isSuperAdmin && currentUser?.id !== 'user-owner' && currentUser?.role !== 'owner' && (
+                  {isSuperAdmin && (currentUser?.email || '').trim().toLowerCase() === 'abdourahmanebathily1@gmail.com' && (
                     <button
                       onClick={() => {
                         setIsUserMenuOpen(false);

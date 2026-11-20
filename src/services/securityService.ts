@@ -139,7 +139,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'products.read',
     'products.create',
     'products.update',
-    // NOT products.delete
+    'products.delete',
     'categories.read',
     'categories.create',
     'categories.update',
@@ -162,6 +162,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'view_products',
     'create_products',
     'edit_products',
+    'delete_products',
     'view_stock',
     'adjust_stock',
     'create_sale',

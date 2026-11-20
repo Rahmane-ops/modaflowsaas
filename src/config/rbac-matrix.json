@@ -90,14 +90,14 @@
         "read": ["products", "categories", "inventory", "sales", "customers", "suppliers", "members", "reports"],
         "create": ["products", "categories", "inventory", "sales", "customers"],
         "update": ["products", "categories", "inventory", "sales", "customers"],
-        "delete": [],
+        "delete": ["products"],
         "reports": ["operational"]
       },
       "modules": {
-        "products": { "read": true, "create": true, "update": true, "delete": false },
+        "products": { "read": true, "create": true, "update": true, "delete": true },
         "categories": { "read": true, "create": true, "update": true, "delete": false },
         "inventory": { "read": true, "create": true, "update": true, "delete": false },
-        "sales": { "read": true, "create": true, "update": true, "delete": false },
+        "sales": { "read": true, "create": true, "update": false, "delete": false },
         "customers": { "read": true, "create": true, "update": true, "delete": false },
         "suppliers": { "read": true, "create": false, "update": false, "delete": false },
         "expenses": { "read": false, "create": false, "update": false, "delete": false },
@@ -110,7 +110,7 @@
         "export": false
       },
       "constraints": [
-        "Ne peut pas supprimer de produits ou catégories.",
+        "Peut supprimer des articles du stock et du catalogue, mais ne peut pas supprimer de catégories.",
         "Ne peut pas rembourser de vente par défaut sans permission explicite (sales.refund).",
         "Ne peut pas modifier les rôles de l'équipe ni inviter des membres par défaut.",
         "Ne peut pas modifier les paramètres de sécurité ou l'abonnement.",

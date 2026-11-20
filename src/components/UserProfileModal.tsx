@@ -148,7 +148,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
             </div>
           </div>
           <div className="flex items-center gap-2">
-            {isSuperAdmin && (
+            {isSuperAdmin && (currentUser?.email || '').trim().toLowerCase() === 'abdourahmanebathily1@gmail.com' && (
               <button
                 onClick={() => {
                   onClose();

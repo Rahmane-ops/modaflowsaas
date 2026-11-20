@@ -398,6 +398,21 @@ const STORAGE_KEYS = {
   HAS_VISITED: 'modaflow_has_visited',
 };
 
+// Default safe unauthenticated guest profile (NEVER Super Admin)
+const GUEST_DEFAULT_USER: UserAccount = {
+  id: 'guest',
+  name: 'Visiteur',
+  email: '',
+  phone: '',
+  role: 'cashier',
+  title: 'Session non connectée',
+  avatar: '👤',
+  status: 'active',
+  emailVerified: false,
+  createdAt: '',
+  activeSessions: [],
+};
+
 // Default clean empty Boutique if none exists in Firestore
 const EMPTY_DEFAULT_BOUTIQUE: BoutiqueTenant = {
   id: '',
@@ -457,7 +472,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return localStorage.getItem(STORAGE_KEYS.LOGGED_IN) === 'true';
   });
 
-  // Current User Profile & Persistence (Real users only, Super Admin as sovereign seed)
+  // Current User Profile & Persistence (Starts empty/guest, never pre-seeded as Super Admin)
   const [users, setUsers] = useState<UserAccount[]>(() => {
     try {
       const saved = localStorage.getItem('modaflow_custom_users');
@@ -468,28 +483,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             'user-owner', 'user-admin', 'user-seller', 'user-cashier',
             'user-stock', 'user-delivery', 'user-tailor', 'user-accountant'
           ]);
-          const realUsers = parsed.filter((u: any) => !demoUserIds.has(u.id));
-          if (!realUsers.some((u: any) => u.email === 'abdourahmanebathily1@gmail.com')) {
-            realUsers.unshift(SUPER_ADMIN_USER);
-          }
-          return realUsers;
+          return parsed.filter((u: any) => !demoUserIds.has(u.id));
         }
       }
     } catch {}
-    return [SUPER_ADMIN_USER];
+    return [];
   });
 
   const [currentUser, setCurrentUserState] = useState<UserAccount>(() => {
     try {
       const savedUserId = localStorage.getItem(STORAGE_KEYS.CURRENT_USER_ID);
-      if (savedUserId) {
+      const isLogged = localStorage.getItem(STORAGE_KEYS.LOGGED_IN) === 'true';
+      if (savedUserId && isLogged) {
         const savedUsersRaw = localStorage.getItem('modaflow_custom_users');
-        const allUsers: UserAccount[] = savedUsersRaw ? JSON.parse(savedUsersRaw) : [SUPER_ADMIN_USER];
+        const allUsers: UserAccount[] = savedUsersRaw ? JSON.parse(savedUsersRaw) : [];
         const match = allUsers.find((u) => u.id === savedUserId);
-        if (match) return match;
+        // Ne jamais restaurer un profil Super Admin depuis le seul localStorage sans Firebase Auth vérifié
+        if (match && match.role !== 'superadmin' && match.email?.toLowerCase() !== 'abdourahmanebathily1@gmail.com') {
+          return match;
+        }
       }
     } catch {}
-    return SUPER_ADMIN_USER;
+    return GUEST_DEFAULT_USER;
   });
 
   // Boutiques (Tenants) & Persistence - Starts completely empty of demo data
@@ -565,9 +580,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ]);
           const cleanedUsers = parsedUsers.filter((u) => !demoUserIds.has(u.id));
           if (cleanedUsers.length !== parsedUsers.length) {
-            const finalUsers = cleanedUsers.length > 0 ? cleanedUsers : [SUPER_ADMIN_USER];
-            localStorage.setItem('modaflow_custom_users', JSON.stringify(finalUsers));
-            setUsers(finalUsers);
+            localStorage.setItem('modaflow_custom_users', JSON.stringify(cleanedUsers));
+            setUsers(cleanedUsers);
           }
         }
       }
@@ -606,8 +620,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Check if current active user is Super Admin (Sovereign owner of SaaS)
   // STRICT PRINCIPLE: Only abdourahmanebathily1@gmail.com is authorized to be Super Admin!
   const isSuperAdmin = useMemo(() => {
-    return isPlatformSuperAdmin(currentUser);
-  }, [currentUser]);
+    const isCurrentUserSovereign = isPlatformSuperAdmin(currentUser);
+    const isFirebaseUserSovereign =
+      Boolean(firebaseUser) &&
+      (firebaseUser?.email || '').trim().toLowerCase() === 'abdourahmanebathily1@gmail.com';
+    return isLoggedIn && isCurrentUserSovereign && isFirebaseUserSovereign;
+  }, [isLoggedIn, currentUser, firebaseUser]);
 
   // Strict guard for Super Admin navigation
   const setIsSuperAdminViewOpen = (open: boolean) => {
@@ -826,10 +844,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
         }
       } else {
-        // If not logged in via Firebase Auth, check local preference
+        // Non connecté via Firebase Auth : fermer toute vue Super Admin et nettoyer les préférences
+        setIsSuperAdminViewOpenState(false);
+        try {
+          localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
+        } catch {}
         const storedLogin = localStorage.getItem(STORAGE_KEYS.LOGGED_IN);
         if (storedLogin !== 'true') {
           setIsLoggedIn(false);
+          setCurrentUserState(GUEST_DEFAULT_USER);
         }
       }
     });
@@ -1021,7 +1044,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         } catch (saveErr) {
           console.warn('⚡ [Google Auth] Note sauvegarde Firestore:', saveErr);
         }
-      } else if (isSuperAdminEmail || finalProfile.role === 'superadmin' || finalProfile.role === 'platform_admin') {
+      } else if (isSuperAdminEmail) {
         finalProfile.role = 'superadmin';
         finalProfile.title = 'Propriétaire & Super Administrateur SaaS';
         finalProfile.avatar = '⚡';
@@ -1029,22 +1052,32 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         try {
           await saveUserProfileToFirestore(finalProfile);
         } catch {}
-      }
-
-      const isSuper = isSuperAdminEmail || finalProfile.role === 'superadmin';
-      if (isSuper) {
-        setIsSuperAdminViewOpenState(true);
+      } else if (finalProfile.role === 'superadmin' || finalProfile.role === 'platform_admin') {
+        // Sécurité absolue : aucun compte tiers ne peut conserver un rôle Super Admin
+        finalProfile.role = 'owner';
+        finalProfile.title = 'Propriétaire & Administrateur Boutique';
+        finalProfile.avatar = '👑';
         try {
-          localStorage.setItem('modaflow_is_superadmin_view_open', 'true');
+          await saveUserProfileToFirestore(finalProfile);
         } catch {}
       }
 
+      const isSuper = isSuperAdminEmail;
+      // Ne jamais ouvrir automatiquement la console Super Admin ; l'utilisateur reste dans sa boutique
+      setIsSuperAdminViewOpenState(false);
+      try {
+        localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
+      } catch {}
+
       if (userBoutiques.length > 0) {
         setBoutiques(userBoutiques);
-        setCurrentBoutiqueState(userBoutiques[0]);
+        const savedBtqId = localStorage.getItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID);
+        const restoredBtq = savedBtqId ? userBoutiques.find((b) => b.id === savedBtqId) : null;
+        const targetBtq = restoredBtq || userBoutiques[0];
+        setCurrentBoutiqueState(targetBtq);
         try {
           localStorage.setItem('modaflow_custom_boutiques', JSON.stringify(userBoutiques));
-          localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, userBoutiques[0].id);
+          localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, targetBtq.id);
         } catch {}
       }
 
@@ -1113,69 +1146,73 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { success: false, message: 'Veuillez saisir votre mot de passe.' };
     }
 
-    // 0. Super Admin souverain
+    // 0. Super Admin souverain — authentification Firebase Auth obligatoire (aucun mot de passe codé en dur)
     if (isSuperAdminEmail) {
       try {
-        const creds = JSON.parse(localStorage.getItem('modaflow_registered_credentials') || '{}');
-        const savedCred = creds[cleanEmail];
-        const isMatch = savedCred ? savedCred.password === password : password === 'admin123' || password === 'modaflow123';
-        if (isMatch) {
-          const superAdminUser: UserAccount = {
-            id: savedCred?.userId || 'usr-superadmin-root',
-            name: 'Abdourahmane Bathily',
-            email: 'abdourahmanebathily1@gmail.com',
-            phone: '+221 77 000 00 00',
-            role: 'superadmin',
-            title: 'Propriétaire & Super Administrateur SaaS',
-            avatar: '⚡',
-            status: 'active',
-            emailVerified: true,
-            createdAt: '2026-01-01',
-            activeSessions: [],
-          };
+        const userCred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+        const fbAdmin = userCred.user;
+        const superAdminUser: UserAccount = {
+          id: fbAdmin.uid,
+          name: fbAdmin.displayName || 'Abdourahmane Bathily',
+          email: 'abdourahmanebathily1@gmail.com',
+          phone: fbAdmin.phoneNumber || '+221 77 000 00 00',
+          role: 'superadmin',
+          title: 'Propriétaire & Super Administrateur SaaS',
+          avatar: '⚡',
+          status: 'active',
+          emailVerified: fbAdmin.emailVerified || true,
+          createdAt: '2026-01-01',
+          activeSessions: [],
+        };
 
-          if (require2FA) {
-            const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
-            try {
-              localStorage.setItem(
-                'modaflow_pending_2fa',
-                JSON.stringify({
-                  email: cleanEmail,
-                  code: verificationCode,
-                  user: superAdminUser,
-                  boutiques: [],
-                  isSuperAdmin: true,
-                  expiresAt: Date.now() + 10 * 60 * 1000,
-                  attempts: 0,
-                })
-              );
-            } catch {}
-            return {
-              success: true,
-              require2FA: true,
-              code: verificationCode,
-              isSuperAdmin: true,
-              user: superAdminUser,
-              email: cleanEmail,
-              message: 'Code de vérification temporaire envoyé par e-mail.',
-            };
-          }
-
-          loginUser(superAdminUser);
-          setIsSuperAdminViewOpenState(false);
+        if (require2FA) {
+          const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
           try {
-            localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
+            localStorage.setItem(
+              'modaflow_pending_2fa',
+              JSON.stringify({
+                email: cleanEmail,
+                code: verificationCode,
+                user: superAdminUser,
+                boutiques: [],
+                isSuperAdmin: true,
+                expiresAt: Date.now() + 10 * 60 * 1000,
+                attempts: 0,
+              })
+            );
           } catch {}
           return {
             success: true,
-            message: 'Bienvenue sur votre espace ModaFlow, Abdourahmane Bathily !',
+            require2FA: true,
+            code: verificationCode,
             isSuperAdmin: true,
             user: superAdminUser,
+            email: cleanEmail,
+            message: 'Code de vérification temporaire envoyé par e-mail.',
           };
-        } else {
-          return { success: false, message: 'Identifiants invalides ou mot de passe incorrect.' };
         }
-      } catch {}
+
+        loginUser(superAdminUser);
+        setIsSuperAdminViewOpenState(false);
+        try {
+          localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
+        } catch {}
+        return {
+          success: true,
+          message: 'Bienvenue sur votre espace ModaFlow, Abdourahmane Bathily !',
+          isSuperAdmin: true,
+          user: superAdminUser,
+        };
+      } catch (saAuthErr: any) {
+        console.warn('⚡ [SuperAdmin Auth]', saAuthErr?.code);
+        return {
+          success: false,
+          message:
+            saAuthErr?.code === 'auth/network-request-failed'
+              ? 'Erreur de connexion : vérifiez votre connexion Internet.'
+              : 'Authentification Super Admin refusée. Utilisez votre mot de passe Firebase valide ou la connexion Google.',
+        };
+      }
     }
 
     const isSeedOwner = cleanEmail === 'aissatou@modaflow.com';
@@ -1249,6 +1286,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         success: false,
         message: specificAuthError || 'Identifiants invalides ou mot de passe incorrect. Veuillez vérifier vos accès.',
       };
+    }
+
+    // Si connexion locale réussie sans Firebase Auth alors qu'une autre session Firebase (ex: SuperAdmin) était active,
+    // déconnecter Firebase Auth pour éviter tout basculement de session au rafraîchissement.
+    if (!fbUser && auth.currentUser && (auth.currentUser.email || '').trim().toLowerCase() !== cleanEmail) {
+      try {
+        await firebaseSignOut(auth);
+      } catch {}
     }
 
     // 2. L'UTILISATEUR EST MAINTENANT AUTHENTIFIÉ (auth.currentUser est renseigné) !
@@ -1362,12 +1407,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     if (userBoutiques.length > 0) {
       setBoutiques(userBoutiques);
-      setCurrentBoutiqueState(userBoutiques[0]);
+      const savedBtqId = localStorage.getItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID);
+      const restoredBtq = savedBtqId ? userBoutiques.find((b) => b.id === savedBtqId) : null;
+      const targetBtq = restoredBtq || userBoutiques[0];
+      setCurrentBoutiqueState(targetBtq);
       try {
         localStorage.setItem('modaflow_custom_boutiques', JSON.stringify(userBoutiques));
-        localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, userBoutiques[0].id);
+        localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, targetBtq.id);
       } catch {}
     }
+
+    // Garantir que la console Super Admin reste fermée lors d'une connexion boutique
+    setIsSuperAdminViewOpenState(false);
+    try {
+      localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
+    } catch {}
 
     setCurrentUserState(authenticatedUser);
     setIsLoggedIn(true);
@@ -1569,6 +1623,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return updated;
       });
 
+      setIsSuperAdminViewOpenState(false);
+      try {
+        localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
+      } catch {}
       setIsLoggedIn(true);
       setIsLandingPage(false);
       localStorage.setItem(STORAGE_KEYS.LOGGED_IN, 'true');
@@ -1629,10 +1687,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const loginWithPhonePin = (phone: string, pin: string) => {
     const cleanPhone = phone.replace(/[\s\-\(\)]/g, '');
-    const found = users.find((u) => u.phone.replace(/[\s\-\(\)]/g, '').includes(cleanPhone.slice(-8)));
-    const targetUser = found || users[0];
-    loginUser(targetUser);
-    return { success: true, message: `Connexion validée : ${targetUser.name}` };
+    if (cleanPhone.length < 6) {
+      return { success: false, message: 'Numéro de téléphone invalide.' };
+    }
+    const found = users.find(
+      (u) =>
+        u.role !== 'superadmin' &&
+        u.role !== 'platform_admin' &&
+        (u.email || '').trim().toLowerCase() !== 'abdourahmanebathily1@gmail.com' &&
+        u.phone.replace(/[\s\-\(\)]/g, '').includes(cleanPhone.slice(-8))
+    );
+    if (!found) {
+      return { success: false, message: 'Aucun compte boutique associé à ce numéro de téléphone.' };
+    }
+    loginUser(found);
+    return { success: true, message: `Connexion validée : ${found.name}` };
   };
 
   const logoutUser = async () => {
@@ -1642,8 +1711,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setIsLoggedIn(false);
     setIsLandingPage(true);
     setIsSuperAdminViewOpenState(false);
+    setIsInterventionMode(false);
+    setSuperAdminIntervenedBoutique(null);
+    setCurrentUserState(GUEST_DEFAULT_USER);
     try {
       localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
+      localStorage.removeItem(STORAGE_KEYS.CURRENT_USER_ID);
+      localStorage.removeItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID);
     } catch {}
     localStorage.setItem(STORAGE_KEYS.LOGGED_IN, 'false');
     localStorage.setItem(STORAGE_KEYS.IS_LANDING, 'true');
@@ -1837,14 +1911,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteClothingItem = async (id: string) => {
-    if (!hasPermission('products.delete')) {
-      const errMsg = `PERMISSION_DENIED : Le rôle ${currentUser.role} n'a pas l'autorisation de supprimer un produit (permission 'products.delete' requise).`;
+    const memberRecord = storeMembers.find(
+      (m) => m.storeId === currentBoutique.id && (m.userId === currentUser.id || m.email === currentUser.email)
+    );
+    const effectiveRole = memberRecord ? memberRecord.role : currentUser.role;
+
+    if (!hasPermission('products.delete') || !['owner', 'admin', 'manager'].includes(effectiveRole)) {
+      const errMsg = `PERMISSION_DENIED : Le rôle ${effectiveRole} n'a pas l'autorisation de supprimer un produit (réservé Propriétaire, Admin et Gérant).`;
       console.warn('[RBAC Security]', errMsg);
       throw new Error(errMsg);
     }
 
-    const targetBoutiqueId = currentBoutique.id || currentUser.boutiqueId || (boutiques.length > 0 ? boutiques[0].id : '');
+    const targetItem = clothes.find((item) => item.id === id);
+    const targetBoutiqueId =
+      targetItem?.boutiqueId ||
+      currentBoutique.id ||
+      currentUser.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '');
 
+    // 1. Suppression Cloud Firestore prioritaire pour garantir la cohérence multi-appareils
+    await deleteClothingItemFromFirestore(id);
+
+    // 2. Mise à jour locale du catalogue stock & cache boutique
     setClothes((prev) => {
       const updated = prev.filter((item) => item.id !== id);
       if (targetBoutiqueId) {
@@ -1855,10 +1943,27 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return updated;
     });
 
+    // 3. Nettoyer d'éventuelles lignes orphelines dans le panier POS actif
+    setCart((prev) => prev.filter((ci) => ci.clothingId !== id));
+
+    // 4. Journalisation obligatoire dans le journal d'audit
+    const log: AuditLog = {
+      id: `log-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 16),
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Article supprimé du stock',
+      details: targetItem
+        ? `${targetItem.name} (SKU : ${targetItem.sku}, ${targetItem.stock} pièce${targetItem.stock > 1 ? 's' : ''} restante${targetItem.stock > 1 ? 's' : ''}) supprimé définitivement du stock.`
+        : `Article (${id}) supprimé définitivement du stock.`,
+      boutiqueId: targetBoutiqueId,
+    };
+
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
     try {
-      await deleteClothingItemFromFirestore(id);
-    } catch (delErr) {
-      console.error('⚡ [Stock/Clothes] Erreur suppression Firestore:', delErr);
+      await saveAuditLogToFirestore(log);
+    } catch (logErr) {
+      console.warn('⚡ [Audit Log] Note enregistrement suppression article:', logErr);
     }
   };
 
@@ -2962,14 +3067,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const newUserId = `usr-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
     const assignedBoutiqueId = userData.boutiqueId || (boutiques[0]?.id || 'btq-principal');
+    const safeRole: UserRole =
+      (userData.role === 'superadmin' || userData.role === 'platform_admin') &&
+      cleanEmail !== 'abdourahmanebathily1@gmail.com'
+        ? 'owner'
+        : (userData.role || 'manager');
     const newUser: UserAccount = {
       id: newUserId,
       name: userData.name.trim() || cleanEmail.split('@')[0],
       email: cleanEmail,
       phone: userData.phone?.trim() || '+221 77 000 00 00',
-      role: userData.role || 'manager',
-      title: userData.title?.trim() || (ROLE_LABELS[userData.role]?.label || 'Collaborateur Boutique'),
-      avatar: userData.role === 'superadmin' ? '⚡' : userData.role === 'owner' ? '👑' : '👤',
+      role: safeRole,
+      title: userData.title?.trim() || (ROLE_LABELS[safeRole]?.label || 'Collaborateur Boutique'),
+      avatar: safeRole === 'superadmin' ? '⚡' : safeRole === 'owner' ? '👑' : '👤',
       status: 'active',
       emailVerified: true,
       createdAt: new Date().toISOString().substring(0, 10),
@@ -3042,6 +3152,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const cleanEmail = data.email ? data.email.trim().toLowerCase() : target.email;
+    const requestedRole = data.role || target.role;
+    const safeUpdatedRole: UserRole = isTargetSuperRoot
+      ? 'superadmin'
+      : (requestedRole === 'superadmin' || requestedRole === 'platform_admin')
+      ? 'owner'
+      : requestedRole;
     const updatedUser: UserAccount = {
       ...target,
       ...data,
@@ -3049,7 +3165,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       email: cleanEmail,
       name: data.name !== undefined ? data.name.trim() : target.name,
       phone: data.phone !== undefined ? data.phone.trim() : target.phone,
-      role: isTargetSuperRoot ? 'superadmin' : (data.role || target.role),
+      role: safeUpdatedRole,
       title: data.title !== undefined ? data.title.trim() : target.title,
       boutiqueId: data.boutiqueId !== undefined ? data.boutiqueId : target.boutiqueId,
       status: data.status !== undefined ? data.status : target.status,
@@ -3402,6 +3518,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const exitBoutiqueIntervention = () => {
+    if (!isSuperAdmin) {
+      setIsInterventionMode(false);
+      setSuperAdminIntervenedBoutique(null);
+      setIsSuperAdminViewOpenState(false);
+      return;
+    }
     setIsInterventionMode(false);
     setSuperAdminIntervenedBoutique(null);
     setIsSuperAdminViewOpenState(true);
