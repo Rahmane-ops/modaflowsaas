@@ -25,7 +25,10 @@ import { SuperAdminDashboard } from './components/superadmin/SuperAdminDashboard
 import { PWAInstallModal } from './components/pwa/PWAInstallModal';
 import { OfflineBanner } from './components/pwa/OfflineBanner';
 import { usePWAInstall } from './hooks/usePWAInstall';
-import { Order } from './types';
+import { OpenCashSessionModal } from './components/OpenCashSessionModal';
+import { CashRegisterModal } from './components/CashRegisterModal';
+import { CashClosingDetailsModal } from './components/CashClosingDetailsModal';
+import { CashRegisterClosing, Order } from './types';
 
 const AppContent: React.FC = () => {
   const { 
@@ -61,6 +64,9 @@ const AppContent: React.FC = () => {
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [exportInitialTab, setExportInitialTab] = useState<'monthly' | 'sales' | 'accounting'>('monthly');
+  const [isOpenCashModalOpen, setIsOpenCashModalOpen] = useState(false);
+  const [isCloseCashModalOpen, setIsCloseCashModalOpen] = useState(false);
+  const [selectedClosingDetails, setSelectedClosingDetails] = useState<CashRegisterClosing | null>(null);
 
   // PWA Installation state & hooks
   const { isInstalled, hasDismissedRecently } = usePWAInstall();
@@ -218,6 +224,8 @@ const AppContent: React.FC = () => {
           onOpenCart={() => setIsCartOpen(true)}
           onOpenAuthModal={() => setAuthModalOpen(true)}
           onOpenLanding={() => setIsLandingPage(true)}
+          onOpenCashRegister={() => setIsOpenCashModalOpen(true)}
+          onCloseCashRegister={() => setIsCloseCashModalOpen(true)}
         />
 
         {/* Super Admin Sovereign Intervention Mode Banner (Total Access to All Boutiques) */}
@@ -298,6 +306,7 @@ const AppContent: React.FC = () => {
             onViewInvoice={handleViewInvoice} 
             onEditOrder={(order) => setEditingOrder(order)}
             onOpenExportModal={handleOpenExportModal}
+            onRequestOpenCashRegister={() => setIsOpenCashModalOpen(true)}
           />
         )}
 
@@ -306,13 +315,19 @@ const AppContent: React.FC = () => {
         )}
 
         {activeTab === 'livraisons' && (
-          <DeliveryView onViewInvoice={handleViewInvoice} />
+          <DeliveryView
+            onViewInvoice={handleViewInvoice}
+            onRequestOpenCashRegister={() => setIsOpenCashModalOpen(true)}
+          />
         )}
 
         {activeTab === 'comptabilite' && (
           <AccountingView 
             onViewInvoiceByNumber={handleViewInvoiceByNumber} 
             onOpenExportModal={handleOpenExportModal}
+            onOpenCashRegister={() => setIsOpenCashModalOpen(true)}
+            onCloseCashRegister={() => setIsCloseCashModalOpen(true)}
+            onViewClosingDetails={(closing) => setSelectedClosingDetails(closing)}
           />
         )}
 
@@ -334,6 +349,26 @@ const AppContent: React.FC = () => {
         isOpen={isCartOpen}
         onClose={() => setIsCartOpen(false)}
         onOrderCreated={handleOrderCreated}
+        onRequestOpenCashRegister={() => setIsOpenCashModalOpen(true)}
+      />
+
+      {/* Modal: Ouverture de caisse (couche supérieure pour ne pas perdre le panier en cours) */}
+      <OpenCashSessionModal
+        isOpen={isOpenCashModalOpen}
+        onClose={() => setIsOpenCashModalOpen(false)}
+      />
+
+      {/* Modal: Fermeture & Rapprochement de caisse (Ticket Z) */}
+      <CashRegisterModal
+        isOpen={isCloseCashModalOpen}
+        onClose={() => setIsCloseCashModalOpen(false)}
+        onRequestOpenCashRegister={() => setIsOpenCashModalOpen(true)}
+      />
+
+      {/* Modal: Détail d'une clôture Z archivée */}
+      <CashClosingDetailsModal
+        closing={selectedClosingDetails}
+        onClose={() => setSelectedClosingDetails(null)}
       />
 
       {/* Modal: PDF Invoice Viewer & Print */}

@@ -406,7 +406,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <div className="flex items-center gap-2 text-[11px] text-slate-600 mt-0.5">
                       <span>{order.invoiceNumber}</span>
                       <span>·</span>
-                      <span className="capitalize">{order.paymentMethod === 'orange_money' ? 'Orange Money' : order.paymentMethod}</span>
+                      <span className="truncate">
+                        {order.paymentMethod === 'mixte' || (order.payments && order.payments.length > 1)
+                          ? `Mixte (${(order.payments || [])
+                              .map((p) =>
+                                `${
+                                  p.method === 'wave'
+                                    ? 'Wave'
+                                    : p.method === 'orange_money'
+                                    ? 'OM'
+                                    : 'Cash'
+                                } ${p.amount.toLocaleString('fr-FR')} F`
+                              )
+                              .join(' · ')})`
+                          : order.paymentMethod === 'orange_money'
+                          ? 'Orange Money'
+                          : order.paymentMethod === 'wave'
+                          ? 'Wave'
+                          : 'Espèces'}
+                      </span>
                     </div>
                   </div>
 

@@ -21,6 +21,7 @@ import {
   printTicketDeCaisse,
   downloadTicketDeCaissePDF
 } from '../services/pdfService';
+import { formatPaymentSplitsSummary } from '../utils/paymentUtils';
 
 interface InvoiceModalProps {
   order: Order | null;
@@ -379,6 +380,11 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({ order, onClose }) =>
                     <p className="text-[11px] text-slate-500 mt-1">
                       Mode : <strong>{getPaymentLabel(order.paymentMethod)}</strong>
                     </p>
+                    {order.payments && order.payments.length > 1 && (
+                      <p className="text-[10px] font-mono tabular-nums text-slate-600 mt-0.5">
+                        {formatPaymentSplitsSummary(order.payments)}
+                      </p>
+                    )}
                     {order.deliveredAt && (
                       <p className="text-[10px] text-slate-400 font-mono">
                         Livré le : {order.deliveredAt}
@@ -532,6 +538,11 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({ order, onClose }) =>
                 <p className="text-[10px] text-slate-500 mt-1">
                   Règlement : {getPaymentLabel(order.paymentMethod)}
                 </p>
+                {order.payments && order.payments.length > 1 && (
+                  <p className="text-[9px] font-mono tabular-nums text-slate-600 mt-0.5">
+                    {formatPaymentSplitsSummary(order.payments)}
+                  </p>
+                )}
               </div>
 
               {/* Barcode / Footer */}

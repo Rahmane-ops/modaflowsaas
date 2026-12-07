@@ -1,6 +1,7 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { Order, Transaction, BoutiqueTenant, UserAccount, CashRegisterClosing } from '../types';
+import { formatPaymentSplitsSummary, hasAnyBreakdownEntry } from '../utils/paymentUtils';
 
 /**
  * Format currency in FCFA
@@ -20,6 +21,8 @@ export const getPaymentLabel = (method: string): string => {
       return 'Orange Money';
     case 'cash':
       return 'Espèces (Cash)';
+    case 'mixte':
+      return 'Paiement mixte';
     default:
       return method;
   }
@@ -126,15 +129,22 @@ export const generateInvoicePDFDoc = (
   doc.text(`Date & Heure : ${order.createdAt}`, 112, y + 13);
   doc.text(`Vendeur : ${order.createdBySellerName || 'Boutique'}`, 112, y + 19);
   doc.text(`Règlement : ${getPaymentLabel(order.paymentMethod)}`, 112, y + 25);
+  if (order.payments && order.payments.length > 1) {
+    doc.setFontSize(7);
+    doc.setTextColor(71, 85, 105);
+    doc.text(formatPaymentSplitsSummary(order.payments), 112, y + 29, { maxWidth: 80 });
+    doc.setFontSize(9);
+  }
 
   const isPaid = order.status === 'livre_paye';
+  const statusY = order.payments && order.payments.length > 1 ? y + 34.5 : y + 31;
   doc.setFont('helvetica', 'bold');
   if (isPaid) {
     doc.setTextColor(16, 185, 129); // Emerald 600
-    doc.text('STATUT : PAYÉ & SOLDÉ', 112, y + 31);
+    doc.text('STATUT : PAYÉ & SOLDÉ', 112, statusY);
   } else {
     doc.setTextColor(217, 119, 6); // Amber 600
-    doc.text('STATUT : EN COURS (À RÉGLER)', 112, y + 31);
+    doc.text('STATUT : EN COURS (À RÉGLER)', 112, statusY);
   }
 
   // 3. Articles Table with autoTable
@@ -464,7 +474,15 @@ export const generateTicketDeCaissePDFDoc = (
   doc.setFontSize(7);
   doc.setTextColor(100, 116, 139);
   doc.text(`Mode : ${getPaymentLabel(order.paymentMethod)}`, 40, y, { align: 'center' });
-  y += 6;
+  if (order.payments && order.payments.length > 1) {
+    y += 3.5;
+    doc.setFontSize(6.2);
+    const splitLines = doc.splitTextToSize(formatPaymentSplitsSummary(order.payments), 66);
+    doc.text(splitLines, 40, y, { align: 'center' });
+    y += splitLines.length * 3 + 2.5;
+  } else {
+    y += 6;
+  }
 
   // Footer
   doc.setLineDashPattern([], 0);
@@ -583,7 +601,11 @@ export const shareInvoicePDFOnWhatsApp = async (
     `*${boutique.name.toUpperCase()}*%0A` +
     `Bonjour *${order.clientName}*, voici votre facture pour la commande *${order.invoiceNumber}* :%0A%0A` +
     `• *Montant Total :* ${order.totalAmount.toLocaleString('fr-FR')} FCFA%0A` +
-    `• *Règlement :* ${getPaymentLabel(order.paymentMethod)}%0A` +
+    `• *Règlement :* ${getPaymentLabel(order.paymentMethod)}${
+      order.payments && order.payments.length > 1
+        ? ` (${formatPaymentSplitsSummary(order.payments)})`
+        : ''
+    }%0A` +
     `• *Statut :* ${order.status === 'livre_paye' ? '✅ Payé & Soldé' : '🛵 En cours'}%0A%0A` +
     `📄 _Le document officiel au format PDF vous a été envoyé ci-joint._%0A` +
     `Merci de votre confiance ! ✨`
@@ -1288,7 +1310,7 @@ export const downloadCashRegisterClosingPDF = (
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
-    format: [80, 220], // Standard 80mm thermal receipt format
+    format: [80, 245], // Standard 80mm thermal receipt format with headroom for notes
   });
 
   const primaryColor = [15, 23, 42]; // Slate 900
@@ -1312,110 +1334,159 @@ export const downloadCashRegisterClosingPDF = (
 
   // Title: TICKET Z DE CLÔTURE
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
+  doc.setFontSize(10.5);
   doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
   doc.text('TICKET Z - CLÔTURE DE CAISSE', 40, 29, { align: 'center' });
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8);
+  doc.setFontSize(7.5);
   doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-  doc.text(`N° : ${closing.closingNumber}`, 40, 34, { align: 'center' });
-  doc.text(`Date : ${closing.date} | Clôturé à : ${closing.closedAt || 'Heure fin de journée'}`, 40, 38, { align: 'center' });
-  doc.text(`Caissier : ${closing.closedByUserName} (${closing.closedByUserRole})`, 40, 42, { align: 'center' });
+  doc.text(
+    `N° : ${closing.closingNumber}${closing.sessionNumber ? ` · Session ${closing.sessionNumber}` : ''}`,
+    40,
+    34,
+    { align: 'center' }
+  );
+  let headerY = 38;
+  if (closing.openedAt) {
+    doc.text(
+      `Ouvert : ${closing.openedAt}${closing.openedByUserName ? ` (${closing.openedByUserName})` : ''}`,
+      40,
+      headerY,
+      { align: 'center' }
+    );
+    headerY += 4;
+  }
+  doc.text(`Clôturé : ${closing.closedAt || closing.date}`, 40, headerY, { align: 'center' });
+  headerY += 4;
+  doc.text(`Caissier : ${closing.closedByUserName} (${closing.closedByUserRole})`, 40, headerY, {
+    align: 'center',
+  });
+  headerY += 3;
 
   // Divider
-  doc.line(5, 45, 75, 45);
+  doc.line(5, headerY, 75, headerY);
 
-  let y = 52;
+  let y = headerY + 6;
   const drawRow = (label: string, val: string, isBold: boolean = false) => {
     doc.setFont('helvetica', isBold ? 'bold' : 'normal');
-    doc.setFontSize(8);
+    doc.setFontSize(7.5);
     doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
     doc.text(label, 6, y);
     doc.text(val, 74, y, { align: 'right' });
-    y += 5;
+    y += 4.8;
   };
+
+  const openingFund = closing.openingCashFund || 0;
+  const cashExpenses = closing.theoreticalCashExpenses || 0;
+  const cashRefunds = closing.theoreticalCashRefunds || 0;
+  const expectedCash =
+    closing.expectedCashTotal ??
+    openingFund + closing.theoreticalCash - cashExpenses - cashRefunds;
 
   // Section Théorique
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8);
   doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-  doc.text('1. SITUATION THÉORIQUE DU SYSTÈME', 6, y);
-  y += 6;
+  doc.text('1. SITUATION ENREGISTRÉE (APPLICATION)', 6, y);
+  y += 5.5;
 
-  if (closing.openingCashFund !== undefined) {
-    drawRow('Fond de caisse initial :', `${closing.openingCashFund.toLocaleString('fr-FR')} FCFA`);
+  drawRow('Fond de caisse initial :', `${openingFund.toLocaleString('fr-FR')} F`);
+  drawRow('Ventes enregistrées :', `${closing.ordersCount}`);
+  drawRow('+ Ventes Espèces :', `${closing.theoreticalCash.toLocaleString('fr-FR')} F`);
+  if (cashExpenses > 0) {
+    drawRow('- Dépenses Espèces :', `-${cashExpenses.toLocaleString('fr-FR')} F`);
   }
-  drawRow('Commandes enregistrées :', `${closing.ordersCount}`);
-  drawRow('Ventes Espèces théoriques :', `${closing.theoreticalCash.toLocaleString('fr-FR')} FCFA`);
-  drawRow('Ventes Wave théoriques :', `${closing.theoreticalWave.toLocaleString('fr-FR')} FCFA`);
-  drawRow('Ventes Orange Money :', `${closing.theoreticalOrangeMoney.toLocaleString('fr-FR')} FCFA`);
-  drawRow('TOTAL RECETTES THÉORIQUES :', `${closing.theoreticalTotalRevenue.toLocaleString('fr-FR')} FCFA`, true);
+  if (cashRefunds > 0) {
+    drawRow('- Remboursements Esp. :', `-${cashRefunds.toLocaleString('fr-FR')} F`);
+  }
+  drawRow('CASH ATTENDU TIROIR :', `${expectedCash.toLocaleString('fr-FR')} F`, true);
+  y += 1.5;
+  drawRow('Ventes Wave :', `${closing.theoreticalWave.toLocaleString('fr-FR')} F`);
+  drawRow('Ventes Orange Money :', `${closing.theoreticalOrangeMoney.toLocaleString('fr-FR')} F`);
+  drawRow('TOTAL VENTES SESSION :', `${closing.theoreticalTotalRevenue.toLocaleString('fr-FR')} F`, true);
 
   y += 2;
   doc.line(5, y, 75, y);
-  y += 6;
+  y += 5.5;
 
-  // Section Billetage & Comptage Physique
+  // Section Comptage Physique
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
-  doc.text('2. BILLETAGE ESPÈCES COMPTÉ', 6, y);
-  y += 6;
+  doc.setFontSize(8);
+  doc.text('2. COMPTAGE ESPÈCES DISPONIBLE', 6, y);
+  y += 5.5;
 
-  const b = closing.countedCash;
-  if (b) {
-    if (b.b10000 > 0) drawRow(`10 000 FCFA x ${b.b10000} :`, `${(b.b10000 * 10000).toLocaleString('fr-FR')} F`);
-    if (b.b5000 > 0) drawRow(`5 000 FCFA x ${b.b5000} :`, `${(b.b5000 * 5000).toLocaleString('fr-FR')} F`);
-    if (b.b2000 > 0) drawRow(`2 000 FCFA x ${b.b2000} :`, `${(b.b2000 * 2000).toLocaleString('fr-FR')} F`);
-    if (b.b1000 > 0) drawRow(`1 000 FCFA x ${b.b1000} :`, `${(b.b1000 * 1000).toLocaleString('fr-FR')} F`);
-    if (b.b500 > 0) drawRow(`500 FCFA x ${b.b500} :`, `${(b.b500 * 500).toLocaleString('fr-FR')} F`);
-    if (b.coinsTotal > 0) drawRow('Total Pièces :', `${b.coinsTotal.toLocaleString('fr-FR')} F`);
+  const isDenominations =
+    closing.countingMode === 'denominations' ||
+    (closing.countingMode === undefined && hasAnyBreakdownEntry(closing.countedCash));
+
+  if (isDenominations && closing.countedCash) {
+    const b = closing.countedCash;
+    drawRow('Mode de saisie :', 'Billetage détaillé');
+    if (b.b10000 > 0) drawRow(`10 000 F x ${b.b10000} :`, `${(b.b10000 * 10000).toLocaleString('fr-FR')} F`);
+    if (b.b5000 > 0) drawRow(`5 000 F x ${b.b5000} :`, `${(b.b5000 * 5000).toLocaleString('fr-FR')} F`);
+    if (b.b2000 > 0) drawRow(`2 000 F x ${b.b2000} :`, `${(b.b2000 * 2000).toLocaleString('fr-FR')} F`);
+    if (b.b1000 > 0) drawRow(`1 000 F x ${b.b1000} :`, `${(b.b1000 * 1000).toLocaleString('fr-FR')} F`);
+    if (b.b500 > 0) drawRow(`500 F x ${b.b500} :`, `${(b.b500 * 500).toLocaleString('fr-FR')} F`);
+    if (b.coinsTotal > 0) drawRow('Pièces en vrac :', `${b.coinsTotal.toLocaleString('fr-FR')} F`);
+  } else {
+    drawRow('Mode de saisie :', 'Montant direct');
   }
 
-  drawRow('TOTAL ESPÈCES PHYSIQUE :', `${closing.actualCashTotal.toLocaleString('fr-FR')} FCFA`, true);
+  drawRow('TOTAL ESPÈCES COMPTÉ :', `${closing.actualCashTotal.toLocaleString('fr-FR')} F`, true);
 
   y += 2;
   doc.line(5, y, 75, y);
-  y += 6;
+  y += 5.5;
 
   // Section Rapprochement & Écart
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8);
   doc.text('3. RAPPROCHEMENT & CONTRÔLE', 6, y);
-  y += 6;
+  y += 5.5;
 
-  drawRow('Wave vérifié sur terminal :', closing.waveConfirmed ? 'OUI (Vérifié)' : 'NON');
+  drawRow('Wave vérifié terminal :', closing.waveConfirmed ? 'OUI (Vérifié)' : 'NON');
   drawRow('Orange Money vérifié :', closing.orangeMoneyConfirmed ? 'OUI (Vérifié)' : 'NON');
 
-  const diffLabel = 
-    closing.status === 'equilibre' 
-      ? '0 FCFA (Équilibré)' 
-      : closing.status === 'excedent' 
-      ? `+${Math.abs(closing.cashDifference).toLocaleString('fr-FR')} F (Excédent)` 
+  const diffLabel =
+    closing.status === 'equilibre'
+      ? '0 F (Conforme)'
+      : closing.status === 'excedent'
+      ? `+${Math.abs(closing.cashDifference).toLocaleString('fr-FR')} F (Excédent)`
       : `-${Math.abs(closing.cashDifference).toLocaleString('fr-FR')} F (Manquant)`;
 
   drawRow('ÉCART DE CAISSE :', diffLabel, true);
 
   if (closing.notes) {
-    y += 2;
-    doc.setFont('helvetica', 'italic');
+    y += 1.5;
+    doc.setFont('helvetica', 'bold');
     doc.setFontSize(7);
+    doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
+    doc.text(
+      closing.status === 'equilibre' ? 'Notes de clôture :' : "Justification de l'écart :",
+      6,
+      y
+    );
+    y += 3.5;
+    doc.setFont('helvetica', 'italic');
     doc.setTextColor(grayText[0], grayText[1], grayText[2]);
-    doc.text(`Notes : ${closing.notes}`, 6, y);
-    y += 5;
+    const wrappedNotes = doc.splitTextToSize(closing.notes, 68);
+    doc.text(wrappedNotes, 6, y);
+    y += wrappedNotes.length * 3.5 + 2;
   }
 
-  y += 6;
+  y += 4;
   doc.setDrawColor(203, 213, 225);
   doc.line(5, y, 75, y);
-  y += 8;
+  y += 7;
 
   // Signatures
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7.5);
+  doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
   doc.text('Signature Caissier :', 6, y);
   doc.text('Visa Responsable :', 48, y);
-  y += 15;
+  y += 14;
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(6.5);

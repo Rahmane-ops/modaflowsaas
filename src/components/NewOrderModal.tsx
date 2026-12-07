@@ -15,20 +15,25 @@ import {
   AlertCircle,
   Tag,
   Percent,
-  Sparkles
+  Sparkles,
+  Lock,
+  LockOpen
 } from 'lucide-react';
-import { PaymentMethod, OrderDiscount, Order } from '../types';
+import { OrderDiscount, Order, OrderPaymentMethod, PaymentSplit } from '../types';
+import { SplitPaymentSelector, SplitPaymentValue } from './SplitPaymentSelector';
 
 interface NewOrderModalProps {
   isOpen: boolean;
   onClose: () => void;
   onOrderCreated: (order: Order) => void;
+  onRequestOpenCashRegister?: () => void;
 }
 
 export const NewOrderModal: React.FC<NewOrderModalProps> = ({
   isOpen,
   onClose,
   onOrderCreated,
+  onRequestOpenCashRegister,
 }) => {
   const { 
     cart, 
@@ -40,6 +45,7 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
     deliveryDrivers,
     clients,
     currentUser,
+    activeCashSession,
   } = useStore();
 
   const [clientName, setClientName] = useState('');
@@ -49,7 +55,13 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
   const [selectedDriverId, setSelectedDriverId] = useState(
     deliveryDrivers[0]?.id || ''
   );
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('wave');
+  const [splitPayment, setSplitPayment] = useState<SplitPaymentValue>({
+    paymentMethod: 'wave' as OrderPaymentMethod,
+    payments: [] as PaymentSplit[],
+    isValid: true,
+    totalEntered: 0,
+    remaining: 0,
+  });
   const [notes, setNotes] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -83,8 +95,21 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
 
     if (isSubmitting) return;
 
+    if (!activeCashSession) {
+      setErrorMessage(
+        'La caisse est fermée. Veuillez ouvrir la caisse avant de valider cette vente.'
+      );
+      return;
+    }
+
     if (cart.length === 0) {
       setErrorMessage('Votre panier est vide. Veuillez sélectionner des vêtements.');
+      return;
+    }
+    if (!splitPayment.isValid) {
+      setErrorMessage(
+        'La somme des paiements saisis doit correspondre exactement au montant net à encaisser.'
+      );
       return;
     }
     if (!clientName.trim()) {
@@ -122,7 +147,8 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
           : 'Retrait direct en boutique',
         isDelivery,
         deliveryDriverId: isDelivery ? selectedDriverId : undefined,
-        paymentMethod,
+        paymentMethod: splitPayment.paymentMethod,
+        payments: splitPayment.payments,
         status,
         notes: notes.trim() || undefined,
         discount: discountData,
@@ -163,6 +189,30 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
 
         {/* Scrollable Form Content */}
         <div className="p-6 overflow-y-auto space-y-6 flex-1">
+          {!activeCashSession && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-amber-950">Caisse fermée — ventes bloquées</p>
+                  <p className="text-[11px] text-amber-800 mt-0.5">
+                    Ouvrez la caisse du jour pour valider cette commande. Votre panier reste conservé.
+                  </p>
+                </div>
+              </div>
+              {onRequestOpenCashRegister && (
+                <button
+                  type="button"
+                  onClick={onRequestOpenCashRegister}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <LockOpen className="w-3.5 h-3.5" />
+                  Ouvrir la caisse
+                </button>
+              )}
+            </div>
+          )}
+
           {errorMessage && (
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
@@ -405,65 +455,18 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
               )}
             </div>
 
-            {/* Payment Method */}
-            <div className="bg-neutral-50/70 p-4 rounded-2xl border border-neutral-200 space-y-3">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-neutral-700 flex items-center gap-1.5">
-                <CreditCard className="w-3.5 h-3.5 text-neutral-500" />
-                Mode de Règlement
-              </h4>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                {/* Wave */}
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('wave')}
-                  className={`p-3 rounded-xl border flex flex-col items-center justify-center text-center transition-all ${
-                    paymentMethod === 'wave'
-                      ? 'border-[#00A3FF] bg-[#00A3FF]/10 text-neutral-900 ring-2 ring-[#00A3FF]'
-                      : 'border-neutral-200 bg-white text-neutral-600 hover:border-neutral-300'
-                  }`}
-                >
-                  <div className="w-7 h-7 rounded-full bg-[#00A3FF] text-white flex items-center justify-center font-bold text-xs mb-1">
-                    W
-                  </div>
-                  <span className="text-xs font-bold">Wave</span>
-                  <span className="text-[10px] text-neutral-400">Paiement Mobile</span>
-                </button>
-
-                {/* Orange Money */}
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('orange_money')}
-                  className={`p-3 rounded-xl border flex flex-col items-center justify-center text-center transition-all ${
-                    paymentMethod === 'orange_money'
-                      ? 'border-[#FF6600] bg-[#FF6600]/10 text-neutral-900 ring-2 ring-[#FF6600]'
-                      : 'border-neutral-200 bg-white text-neutral-600 hover:border-neutral-300'
-                  }`}
-                >
-                  <div className="w-7 h-7 rounded-full bg-[#FF6600] text-white flex items-center justify-center font-bold text-xs mb-1">
-                    OM
-                  </div>
-                  <span className="text-xs font-bold">Orange Money</span>
-                  <span className="text-[10px] text-neutral-400">Paiement Mobile</span>
-                </button>
-
-                {/* Cash */}
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('cash')}
-                  className={`p-3 rounded-xl border flex flex-col items-center justify-center text-center transition-all ${
-                    paymentMethod === 'cash'
-                      ? 'border-emerald-600 bg-emerald-50 text-neutral-900 ring-2 ring-emerald-600'
-                      : 'border-neutral-200 bg-white text-neutral-600 hover:border-neutral-300'
-                  }`}
-                >
-                  <div className="w-7 h-7 rounded-full bg-emerald-600 text-white flex items-center justify-center font-bold text-xs mb-1">
-                    💵
-                  </div>
-                  <span className="text-xs font-bold">Espèces</span>
-                  <span className="text-[10px] text-neutral-400">Cash à livraison</span>
-                </button>
-              </div>
+            {/* Payment Method (Simple ou Mixte : Cash + Wave + Orange Money) */}
+            <div className="bg-white p-4 rounded-2xl border border-neutral-200">
+              <SplitPaymentSelector
+                totalAmount={finalNetTotal}
+                initialMethod="wave"
+                onChange={setSplitPayment}
+                label={
+                  isDelivery
+                    ? 'Mode de règlement prévu (modifiable à la livraison)'
+                    : 'Mode de règlement (simple ou paiement mixte)'
+                }
+              />
             </div>
 
             {/* Discount Management Block */}
@@ -687,11 +690,11 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
             <button
               type="submit"
               form="new-order-form"
-              disabled={cart.length === 0 || isSubmitting}
-              className={`px-5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition-all shadow-md active:scale-95 cursor-pointer ${
-                cart.length === 0 || isSubmitting
+              disabled={cart.length === 0 || isSubmitting || !activeCashSession || !splitPayment.isValid}
+              className={`px-5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition-all whitespace-nowrap shrink-0 ${
+                cart.length === 0 || isSubmitting || !activeCashSession || !splitPayment.isValid
                   ? 'bg-neutral-200 text-neutral-400 cursor-not-allowed'
-                  : 'bg-neutral-900 hover:bg-neutral-800 text-white'
+                  : 'bg-neutral-900 hover:bg-neutral-800 text-white shadow-md active:scale-95 cursor-pointer'
               }`}
             >
               {isSubmitting ? (

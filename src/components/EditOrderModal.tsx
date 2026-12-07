@@ -41,7 +41,11 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({
   // Local working copy of items
   const [items, setItems] = useState<OrderItem[]>(order?.items || []);
   const [returnsList, setReturnsList] = useState<ReturnItemState[]>([]);
-  const [refundPaymentMethod, setRefundPaymentMethod] = useState<PaymentMethod>(order?.paymentMethod || 'cash');
+  const [refundPaymentMethod, setRefundPaymentMethod] = useState<PaymentMethod>(() => {
+    if (!order) return 'cash';
+    if (order.paymentMethod !== 'mixte') return order.paymentMethod;
+    return order.payments && order.payments.length > 0 ? order.payments[0].method : 'cash';
+  });
   const [returnNotes, setReturnNotes] = useState('');
   
   // Exchange article selector

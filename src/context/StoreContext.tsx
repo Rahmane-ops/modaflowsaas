@@ -1,19 +1,24 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useMemo } from 'react';
 import confetti from 'canvas-confetti';
 import {
+  ActiveCashSessionSummary,
   ActiveTab,
   AuditLog,
   BoutiqueTenant,
   CashCountBreakdown,
+  CashCountingMode,
   CashRegisterClosing,
+  CashRegisterSession,
   Client,
   ClothingCategory,
   ClothingItem,
   Order,
   OrderDiscount,
   OrderItem,
+  OrderPaymentMethod,
   OrderReturn,
   PaymentMethod,
+  PaymentSplit,
   PermissionKey,
   StoreInvitation,
   StoreMember,
@@ -23,6 +28,13 @@ import {
   UserRole,
   UserSession,
 } from '../types';
+import {
+  EMPTY_CASH_BREAKDOWN,
+  formatPaymentSplitsSummary,
+  getOrderPaymentSplits,
+  normalizePaymentSplits,
+  resolveOrderPaymentMethod,
+} from '../utils/paymentUtils';
 import {
   INITIAL_AUDIT_LOGS,
   INITIAL_BOUTIQUES,
@@ -87,7 +99,10 @@ import {
   subscribeToBoutiqueClients,
   subscribeToBoutiqueTransactions,
   subscribeToBoutiqueCashClosings,
+  subscribeToBoutiqueCashSessions,
   subscribeToBoutiqueAuditLogs,
+  subscribeToBoutiqueMembers,
+  subscribeToBoutiqueInvitations,
   subscribeToUserBoutiques,
   findBoutiquesByEmailOrId,
   saveBoutiqueToFirestore,
@@ -101,7 +116,14 @@ import {
   saveTransactionToFirestore,
   deleteTransactionFromFirestore,
   saveCashClosingToFirestore,
+  saveCashSessionToFirestore,
+  closeCashSessionWithTicketZ,
   saveAuditLogToFirestore,
+  saveStoreMemberToFirestore,
+  deleteStoreMemberFromFirestore,
+  saveInvitationToFirestore,
+  deleteInvitationFromFirestore,
+  findInvitationByTokenFromFirestore,
   saveUserProfileToFirestore,
   getUserProfileFromFirestore,
   deleteUserProfileFromFirestore,
@@ -205,11 +227,11 @@ interface StoreContextType {
   getRolePermissionsConfig: (role: UserRole) => RoleConfig | undefined;
   storeMembers: StoreMember[];
   invitations: StoreInvitation[];
-  inviteEmployee: (data: { email: string; name: string; role: UserRole; permissions: PermissionKey[] }) => StoreInvitation;
-  updateMemberRoleAndPermissions: (memberId: string, role: UserRole, permissions: PermissionKey[]) => void;
-  toggleMemberStatus: (memberId: string) => void;
-  removeMember: (memberId: string) => void;
-  cancelInvitation: (invitationId: string) => void;
+  inviteEmployee: (data: { email: string; name: string; role: UserRole; permissions: PermissionKey[] }) => Promise<StoreInvitation>;
+  updateMemberRoleAndPermissions: (memberId: string, role: UserRole, permissions: PermissionKey[]) => Promise<void>;
+  toggleMemberStatus: (memberId: string) => Promise<void>;
+  removeMember: (memberId: string) => Promise<void>;
+  cancelInvitation: (invitationId: string) => Promise<void>;
   acceptInvitation: (token: string) => Promise<{ success: boolean; message: string }>;
 
   // Auth modal management
@@ -261,12 +283,17 @@ interface StoreContextType {
     deliveryAddress: string;
     isDelivery: boolean;
     deliveryDriverId?: string;
-    paymentMethod: PaymentMethod;
+    paymentMethod: OrderPaymentMethod;
+    payments?: PaymentSplit[];
     status: 'en_cours' | 'livre_paye';
     notes?: string;
     discount?: OrderDiscount;
   }) => Promise<Order>;
-  markOrderDeliveredAndPaid: (orderId: string, customPaymentMethod?: PaymentMethod) => Promise<void>;
+  markOrderDeliveredAndPaid: (
+    orderId: string,
+    customPaymentMethod?: OrderPaymentMethod,
+    customPayments?: PaymentSplit[]
+  ) => Promise<void>;
   modifyOrder: (
     orderId: string,
     updatedItems: OrderItem[],
@@ -300,7 +327,24 @@ interface StoreContextType {
   }) => Promise<void>;
   deleteExpense: (id: string) => Promise<void>;
 
-  // Clôture de caisse (Z de caisse)
+  // Sessions & Clôture de caisse (Ouverture / Z de caisse)
+  cashSessions: CashRegisterSession[];
+  activeCashSession: CashRegisterSession | null;
+  activeSessionSummary: ActiveCashSessionSummary;
+  openCashSession: (data: {
+    openingCashFund: number;
+    openingInputMode: CashCountingMode;
+    openingCountBreakdown?: CashCountBreakdown;
+    openingNotes?: string;
+  }) => Promise<CashRegisterSession>;
+  closeCashSession: (data: {
+    countingMode: CashCountingMode;
+    countedCash: CashCountBreakdown;
+    actualCashTotal: number;
+    waveConfirmed: boolean;
+    orangeMoneyConfirmed: boolean;
+    notes?: string;
+  }) => Promise<CashRegisterClosing>;
   cashRegisterClosings: CashRegisterClosing[];
   addCashRegisterClosing: (
     data: Omit<CashRegisterClosing, 'id' | 'closingNumber' | 'closedAt' | 'closedByUserId' | 'closedByUserName' | 'closedByUserRole'>
@@ -543,6 +587,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [transactions, setTransactions] = useState<Transaction[]>(() => INITIAL_TRANSACTIONS);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>(() => INITIAL_AUDIT_LOGS);
   const [cashRegisterClosings, setCashRegisterClosings] = useState<CashRegisterClosing[]>(() => INITIAL_CASH_CLOSINGS);
+  const [cashSessions, setCashSessions] = useState<CashRegisterSession[]>([]);
   const [storeMembers, setStoreMembers] = useState<StoreMember[]>(INITIAL_STORE_MEMBERS);
   const [invitations, setInvitations] = useState<StoreInvitation[]>(INITIAL_INVITATIONS);
 
@@ -671,15 +716,26 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         // 1. Vérification dans Firestore : trouver les boutiques par email ou UID avec retry si nécessaire
         let userBoutiques = await findBoutiquesByEmailOrId(userEmail, fbUser.uid);
 
-        // 2. Vérifier aussi si le profil utilisateur Firestore a un boutiqueId explicite
+        // 2. Vérifier aussi si le profil utilisateur Firestore a un boutiqueId ou storeIds explicite
         let userProfile: UserAccount | null = null;
         try {
           userProfile = await getUserProfileFromFirestore(fbUser.uid);
-          if (userProfile?.boutiqueId && !userBoutiques.some((b) => b.id === userProfile!.boutiqueId)) {
-            const bDocRef = doc(db, 'boutiques', userProfile.boutiqueId);
-            const bDoc = await getDoc(bDocRef);
-            if (bDoc.exists()) {
-              userBoutiques.push({ ...(bDoc.data() as BoutiqueTenant), id: bDoc.id });
+          const profileBtqIds = new Set<string>();
+          if (userProfile?.boutiqueId) profileBtqIds.add(userProfile.boutiqueId);
+          if (Array.isArray(userProfile?.storeIds)) {
+            userProfile.storeIds.forEach((id) => {
+              if (id) profileBtqIds.add(id);
+            });
+          }
+          for (const bId of profileBtqIds) {
+            if (!userBoutiques.some((b) => b.id === bId)) {
+              try {
+                const bDocRef = doc(db, 'boutiques', bId);
+                const bDoc = await getDoc(bDocRef);
+                if (bDoc.exists()) {
+                  userBoutiques.push({ ...(bDoc.data() as BoutiqueTenant), id: bDoc.id });
+                }
+              } catch {}
             }
           }
         } catch (profileErr) {
@@ -692,14 +748,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           userBoutiques = await findBoutiquesByEmailOrId(userEmail, fbUser.uid);
         }
 
-        // Auto-heal : si une boutique existe mais que le profil Firestore n'avait pas encore le boutiqueId
-        if (userProfile && !userProfile.boutiqueId && userBoutiques.length > 0) {
-          try {
-            userProfile.boutiqueId = userBoutiques[0].id;
-            await saveUserProfileToFirestore(userProfile);
-            console.log('⚡ [Auth Listener Auto-Heal] boutiqueId relié au profil utilisateur:', userBoutiques[0].id);
-          } catch (healErr) {
-            console.warn('[Auto-Heal Notice]', healErr);
+        // Auto-heal multi-boutiques : synchroniser boutiqueId et storeIds sur le profil Firestore
+        const discoveredStoreIds = Array.from(new Set(userBoutiques.map((b) => b.id).filter(Boolean)));
+        if (userProfile && discoveredStoreIds.length > 0) {
+          const existingIds = new Set(userProfile.storeIds || []);
+          const missingIds = discoveredStoreIds.some((id) => !existingIds.has(id));
+          if (!userProfile.boutiqueId || missingIds) {
+            try {
+              userProfile.boutiqueId = userProfile.boutiqueId || discoveredStoreIds[0];
+              userProfile.storeIds = Array.from(new Set([...(userProfile.storeIds || []), ...discoveredStoreIds]));
+              await saveUserProfileToFirestore(userProfile);
+              console.log('⚡ [Auth Listener Auto-Heal] storeIds synchronisés:', userProfile.storeIds);
+            } catch (healErr) {
+              console.warn('[Auto-Heal Notice]', healErr);
+            }
           }
         }
 
@@ -780,6 +842,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 saveUserProfileToFirestore(profile).catch(() => {});
               } catch {}
             }
+            // Auto-heal multi-boutiques : synchroniser storeIds et boutiqueId sur le profil existant
+            const discoveredBtqIds = Array.from(new Set(userBoutiques.map((b) => b.id).filter(Boolean)));
+            const currentStoreIdsSet = new Set(profile.storeIds || []);
+            const savedActiveId = localStorage.getItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID);
+            const resolvedActiveId =
+              (savedActiveId && discoveredBtqIds.includes(savedActiveId) ? savedActiveId : null) ||
+              profile.boutiqueId ||
+              discoveredBtqIds[0];
+
+            if (
+              discoveredBtqIds.length > 0 &&
+              (discoveredBtqIds.some((id) => !currentStoreIdsSet.has(id)) ||
+                (resolvedActiveId && profile.boutiqueId !== resolvedActiveId))
+            ) {
+              profile.storeIds = Array.from(new Set([...(profile.storeIds || []), ...discoveredBtqIds]));
+              if (resolvedActiveId) {
+                profile.boutiqueId = resolvedActiveId;
+              }
+              try {
+                await saveUserProfileToFirestore(profile);
+              } catch {}
+            }
+
             setCurrentUserState(profile);
             setUsers((prev) => {
               const idx = prev.findIndex((u) => u.id === profile.id);
@@ -804,6 +889,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               status: 'active',
               emailVerified: fbUser.emailVerified || true,
               createdAt: new Date().toISOString().substring(0, 10),
+              boutiqueId: userBoutiques[0]?.id,
+              storeIds: userBoutiques.map((b) => b.id).filter(Boolean),
               activeSessions: [],
             };
             try {
@@ -904,31 +991,51 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
-    // Load locally cached clothes immediately for instant display
+    let isEffectActive = true;
+    const activeBoutiqueId = currentBoutique.id;
+
+    // Isolation stricte lors du changement de boutique : réinitialiser immédiatement les données de l'ancienne boutique
+    setOrders([]);
+    setClients([]);
+    setTransactions([]);
+    setCashRegisterClosings([]);
+    setCashSessions([]);
+    setAuditLogs([]);
+    setStoreMembers([]);
+    setInvitations([]);
+
+    // Load locally cached clothes strictly scoped to the active boutique (never keep previous boutique's clothes)
     try {
-      const cached = localStorage.getItem(`modaflow_custom_clothes_${currentBoutique.id}`);
+      const cached = localStorage.getItem(`modaflow_custom_clothes_${activeBoutiqueId}`);
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setClothes(parsed);
+        if (Array.isArray(parsed)) {
+          setClothes(parsed.filter((item: ClothingItem) => !item.boutiqueId || item.boutiqueId === activeBoutiqueId));
+        } else {
+          setClothes([]);
         }
+      } else {
+        setClothes([]);
       }
-    } catch {}
+    } catch {
+      setClothes([]);
+    }
 
     setIsSyncing(true);
 
-    // 1. Clothes subscription avec préservation des articles récents
+    // 1. Clothes subscription avec préservation des articles récents de cette boutique uniquement
     const unsubClothes = subscribeToBoutiqueClothes(
-      currentBoutique.id, 
+      activeBoutiqueId,
       (items) => {
+        if (!isEffectActive) return;
         setClothes((prev) => {
           const serverIds = new Set(items.map((i) => i.id));
           const pending = prev.filter(
-            (p) => !serverIds.has(p.id) && p.boutiqueId === currentBoutique.id
+            (p) => !serverIds.has(p.id) && p.boutiqueId === activeBoutiqueId
           );
           const merged = [...items, ...pending];
           try {
-            localStorage.setItem(`modaflow_custom_clothes_${currentBoutique.id}`, JSON.stringify(merged));
+            localStorage.setItem(`modaflow_custom_clothes_${activeBoutiqueId}`, JSON.stringify(merged));
           } catch {}
           return merged;
         });
@@ -936,43 +1043,71 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setLastCloudSync(new Date().toLocaleTimeString('fr-FR'));
       },
       (err) => {
+        if (!isEffectActive) return;
         console.warn('⚡ [subscribeToBoutiqueClothes notice]:', err);
         setIsSyncing(false);
       }
     );
 
     // 2. Orders subscription
-    const unsubOrders = subscribeToBoutiqueOrders(currentBoutique.id, (ords) => {
+    const unsubOrders = subscribeToBoutiqueOrders(activeBoutiqueId, (ords) => {
+      if (!isEffectActive) return;
       setOrders(ords);
     });
 
     // 3. Clients subscription
-    const unsubClients = subscribeToBoutiqueClients(currentBoutique.id, (cls) => {
+    const unsubClients = subscribeToBoutiqueClients(activeBoutiqueId, (cls) => {
+      if (!isEffectActive) return;
       setClients(cls);
     });
 
     // 4. Transactions subscription
-    const unsubTransactions = subscribeToBoutiqueTransactions(currentBoutique.id, (trxs) => {
+    const unsubTransactions = subscribeToBoutiqueTransactions(activeBoutiqueId, (trxs) => {
+      if (!isEffectActive) return;
       setTransactions(trxs);
     });
 
     // 5. Cash closings subscription
-    const unsubClosings = subscribeToBoutiqueCashClosings(currentBoutique.id, (clos) => {
+    const unsubClosings = subscribeToBoutiqueCashClosings(activeBoutiqueId, (clos) => {
+      if (!isEffectActive) return;
       setCashRegisterClosings(clos);
     });
 
+    // 5b. Cash register sessions subscription (strictly scoped to active boutique)
+    const unsubCashSessions = subscribeToBoutiqueCashSessions(activeBoutiqueId, (sessions) => {
+      if (!isEffectActive) return;
+      setCashSessions(sessions);
+    });
+
     // 6. Audit logs subscription
-    const unsubAuditLogs = subscribeToBoutiqueAuditLogs(currentBoutique.id, (logs) => {
+    const unsubAuditLogs = subscribeToBoutiqueAuditLogs(activeBoutiqueId, (logs) => {
+      if (!isEffectActive) return;
       setAuditLogs(logs);
     });
 
+    // 7. Team members subscription scoped strictly to active boutique
+    const unsubMembers = subscribeToBoutiqueMembers(activeBoutiqueId, (members) => {
+      if (!isEffectActive) return;
+      setStoreMembers(members);
+    });
+
+    // 8. Invitations subscription scoped strictly to active boutique
+    const unsubInvitations = subscribeToBoutiqueInvitations(activeBoutiqueId, (invs) => {
+      if (!isEffectActive) return;
+      setInvitations(invs);
+    });
+
     return () => {
+      isEffectActive = false;
       unsubClothes();
       unsubOrders();
       unsubClients();
       unsubTransactions();
       unsubClosings();
+      unsubCashSessions();
       unsubAuditLogs();
+      unsubMembers();
+      unsubInvitations();
     };
   }, [firebaseUser, currentBoutique?.id, isFirebaseLoading]);
 
@@ -1023,22 +1158,30 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         };
       }
 
-      const finalProfile: UserAccount = userProfile || {
-        id: user.uid,
-        name: user.displayName || userEmail.split('@')[0] || (isSuperAdminEmail ? 'Abdourahmane Bathily' : 'Gérant de Boutique'),
-        email: user.email || '',
-        phone: user.phoneNumber || '+221 77 000 00 00',
-        role: isSuperAdminEmail ? 'superadmin' : 'owner',
-        title: isSuperAdminEmail ? 'Propriétaire & Super Administrateur SaaS' : 'Propriétaire & Administrateur',
-        avatar: isSuperAdminEmail ? '⚡' : '👑',
-        status: 'active',
-        emailVerified: user.emailVerified || true,
-        createdAt: new Date().toISOString().substring(0, 10),
-        boutiqueId: userBoutiques[0]?.id,
-        activeSessions: [],
-      };
+      const discoveredIds = Array.from(new Set(userBoutiques.map((b) => b.id).filter(Boolean)));
+      const finalProfile: UserAccount = userProfile
+        ? {
+            ...userProfile,
+            boutiqueId: userProfile.boutiqueId || discoveredIds[0],
+            storeIds: Array.from(new Set([...(userProfile.storeIds || []), ...discoveredIds])),
+          }
+        : {
+            id: user.uid,
+            name: user.displayName || userEmail.split('@')[0] || (isSuperAdminEmail ? 'Abdourahmane Bathily' : 'Gérant de Boutique'),
+            email: user.email || '',
+            phone: user.phoneNumber || '+221 77 000 00 00',
+            role: isSuperAdminEmail ? 'superadmin' : 'owner',
+            title: isSuperAdminEmail ? 'Propriétaire & Super Administrateur SaaS' : 'Propriétaire & Administrateur',
+            avatar: isSuperAdminEmail ? '⚡' : '👑',
+            status: 'active',
+            emailVerified: user.emailVerified || true,
+            createdAt: new Date().toISOString().substring(0, 10),
+            boutiqueId: userBoutiques[0]?.id,
+            storeIds: discoveredIds,
+            activeSessions: [],
+          };
 
-      if (!userProfile) {
+      if (!userProfile || (discoveredIds.length > 0 && (!userProfile.storeIds || discoveredIds.some((id) => !userProfile!.storeIds!.includes(id))))) {
         try {
           await saveUserProfileToFirestore(finalProfile);
         } catch (saveErr) {
@@ -1325,13 +1468,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       userBoutiques = await findBoutiquesByEmailOrId(cleanEmail, fbUser?.uid);
     }
 
-    // Auto-heal : si une boutique est trouvée mais que le profil Firestore n'avait pas encore boutiqueId
-    if (userProfile && !userProfile.boutiqueId && userBoutiques.length > 0) {
-      try {
-        userProfile.boutiqueId = userBoutiques[0].id;
-        await saveUserProfileToFirestore(userProfile);
-        console.log('⚡ [Auto-Heal Email Auth] boutiqueId relié au profil:', userBoutiques[0].id);
-      } catch {}
+    // Auto-heal multi-boutiques : synchroniser boutiqueId et storeIds sur le profil Firestore
+    const discoveredIds = Array.from(new Set(userBoutiques.map((b) => b.id).filter(Boolean)));
+    if (userProfile && discoveredIds.length > 0) {
+      const existingIds = new Set(userProfile.storeIds || []);
+      if (!userProfile.boutiqueId || discoveredIds.some((id) => !existingIds.has(id))) {
+        try {
+          userProfile.boutiqueId = userProfile.boutiqueId || discoveredIds[0];
+          userProfile.storeIds = Array.from(new Set([...(userProfile.storeIds || []), ...discoveredIds]));
+          await saveUserProfileToFirestore(userProfile);
+        } catch {}
+      }
     }
 
     const hasBoutique = userBoutiques.length > 0 || isSeedOwner || isSuperAdminEmail;
@@ -1359,6 +1506,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       emailVerified: fbUser?.emailVerified || true,
       createdAt: new Date().toISOString().substring(0, 10),
       boutiqueId: userBoutiques[0]?.id,
+      storeIds: discoveredIds,
     };
 
     if (fbUser && !userProfile) {
@@ -1448,13 +1596,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     rememberMe: boolean = true,
     isSuper: boolean = false
   ) => {
+    setCart([]);
+    setActiveInvoiceOrder(null);
+
+    let syncedUser = user;
     if (boutiquesList.length > 0) {
       setBoutiques(boutiquesList);
-      setCurrentBoutiqueState(boutiquesList[0]);
+      const savedBtqId = localStorage.getItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID);
+      const restoredBtq = savedBtqId ? boutiquesList.find((b) => b.id === savedBtqId) : null;
+      const targetBtq = restoredBtq || boutiquesList[0];
+      setCurrentBoutiqueState(targetBtq);
       try {
         localStorage.setItem('modaflow_custom_boutiques', JSON.stringify(boutiquesList));
-        localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, boutiquesList[0].id);
+        localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, targetBtq.id);
       } catch {}
+      const mergedIds = Array.from(
+        new Set([...(user.storeIds || []), ...(user.boutiqueId ? [user.boutiqueId] : []), ...boutiquesList.map((b) => b.id)].filter(Boolean))
+      );
+      syncedUser = {
+        ...user,
+        boutiqueId: targetBtq.id,
+        storeIds: mergedIds,
+      };
     }
 
     // Même pour le Super Admin, la connexion atterrit dans la boutique par défaut sans forcer l'ouverture de la console
@@ -1463,11 +1626,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
     } catch {}
 
-    setCurrentUserState(user);
+    setCurrentUserState(syncedUser);
     setIsLoggedIn(true);
     setIsLandingPage(false);
     localStorage.setItem(STORAGE_KEYS.LOGGED_IN, 'true');
-    localStorage.setItem(STORAGE_KEYS.CURRENT_USER_ID, user.id);
+    localStorage.setItem(STORAGE_KEYS.CURRENT_USER_ID, syncedUser.id);
     localStorage.setItem(STORAGE_KEYS.IS_LANDING, 'false');
     try {
       localStorage.removeItem('modaflow_pending_2fa');
@@ -1579,7 +1742,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ownerEmail: cleanEmail,
       };
 
-      // 4. Create User Document WITH boutiqueId linked from the start!
+      // 4. Create User Document WITH boutiqueId + storeIds linked from the start!
       const newProfile: UserAccount = {
         id: userId,
         name: params.name || cleanEmail.split('@')[0],
@@ -1592,12 +1755,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         emailVerified: fbUser?.emailVerified || true,
         createdAt: new Date().toISOString().substring(0, 10),
         boutiqueId: boutiqueId,
+        storeIds: [boutiqueId],
+      };
+
+      const ownerMember: StoreMember = {
+        id: `mem-${boutiqueId}-${userId}`,
+        storeId: boutiqueId,
+        userId,
+        name: newProfile.name,
+        email: cleanEmail,
+        phone: newProfile.phone,
+        role: 'owner',
+        title: 'Propriétaire & Fondateur',
+        avatar: '👑',
+        status: 'active',
+        joinedAt: newProfile.createdAt,
       };
 
       if (fbUser || auth.currentUser) {
         try {
           await saveBoutiqueToFirestore(newBoutique);
           await saveUserProfileToFirestore(newProfile);
+          await saveStoreMemberToFirestore(ownerMember);
           console.log('⚡ [Register] Boutique et Profil enregistrés simultanément dans Firestore:', boutiqueId);
         } catch (fsErr) {
           console.warn('[Firestore Save Notice]', fsErr);
@@ -1714,6 +1893,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setIsInterventionMode(false);
     setSuperAdminIntervenedBoutique(null);
     setCurrentUserState(GUEST_DEFAULT_USER);
+    setBoutiques([]);
+    setCurrentBoutiqueState(EMPTY_DEFAULT_BOUTIQUE);
+    setClothes([]);
+    setOrders([]);
+    setClients([]);
+    setTransactions([]);
+    setAuditLogs([]);
+    setCashRegisterClosings([]);
+    setCashSessions([]);
+    setStoreMembers([]);
+    setInvitations([]);
+    setCart([]);
+    setActiveInvoiceOrder(null);
     try {
       localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
       localStorage.removeItem(STORAGE_KEYS.CURRENT_USER_ID);
@@ -1803,11 +1995,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error("Aucune boutique active n'est sélectionnée pour enregistrer cet article.");
     }
 
-    // Auto-aligner le boutiqueId du profil utilisateur si nécessaire
-    if (currentUser && currentUser.boutiqueId !== targetBoutiqueId) {
-      const updatedUser = { ...currentUser, boutiqueId: targetBoutiqueId };
-      setCurrentUserState(updatedUser);
-      saveUserProfileToFirestore(updatedUser).catch(() => {});
+    // Auto-aligner boutiqueId et storeIds du profil utilisateur si nécessaire
+    if (currentUser) {
+      const existingIds = currentUser.storeIds || [];
+      if (currentUser.boutiqueId !== targetBoutiqueId || !existingIds.includes(targetBoutiqueId)) {
+        const updatedUser: UserAccount = {
+          ...currentUser,
+          boutiqueId: targetBoutiqueId,
+          storeIds: Array.from(new Set([...existingIds, targetBoutiqueId])),
+        };
+        setCurrentUserState(updatedUser);
+        saveUserProfileToFirestore(updatedUser).catch(() => {});
+      }
     }
 
     const id = `cloth-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -2049,13 +2248,111 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // 6. REAL SALES & ATOMIC STOCK DEDUCTION (Cloud Firestore Transactions)
   // --------------------------------------------------------------------------
 
+  const formatLocalDateTime = (dateObj: Date = new Date()): { date: string; dateTime: string } => {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const date = `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())}`;
+    const time = `${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}`;
+    return { date, dateTime: `${date} ${time}` };
+  };
+
+  // Session de caisse actuellement ouverte pour la boutique active
+  const activeCashSession = useMemo<CashRegisterSession | null>(() => {
+    const activeId = currentBoutique?.id || '';
+    const openSessions = cashSessions.filter(
+      (s) => s.status === 'open' && (!activeId || s.storeId === activeId)
+    );
+    if (openSessions.length === 0) return null;
+    return openSessions.sort((a, b) => (b.openedAt || '').localeCompare(a.openedAt || ''))[0];
+  }, [cashSessions, currentBoutique?.id]);
+
+  // Synthèse temps réel strictement calculée sur la session de caisse ouverte
+  const activeSessionSummary = useMemo<ActiveCashSessionSummary>(() => {
+    if (!activeCashSession) {
+      return {
+        openingCashFund: 0,
+        cashSales: 0,
+        cashExpenses: 0,
+        cashRefunds: 0,
+        expectedCash: 0,
+        waveSales: 0,
+        waveExpenses: 0,
+        waveRefunds: 0,
+        waveNet: 0,
+        orangeMoneySales: 0,
+        orangeMoneyExpenses: 0,
+        orangeMoneyRefunds: 0,
+        orangeMoneyNet: 0,
+        totalSales: 0,
+        ordersCount: 0,
+        transactionsCount: 0,
+      };
+    }
+
+    const sessionTrxs = transactions.filter((t) => {
+      if (t.cashSessionId) return t.cashSessionId === activeCashSession.id;
+      return Boolean(t.timestamp && activeCashSession.openedAt && t.timestamp >= activeCashSession.openedAt);
+    });
+
+    const sumBy = (method: PaymentMethod, kind: 'vente' | 'depense' | 'remboursement') =>
+      sessionTrxs
+        .filter((t) => {
+          if (t.paymentMethod !== method) return false;
+          if (kind === 'vente') return t.type === 'vente' || !t.type;
+          return t.type === kind;
+        })
+        .reduce((acc, t) => acc + Math.max(0, Number(t.amount) || 0), 0);
+
+    const openingCashFund = Math.max(0, Number(activeCashSession.openingCashFund) || 0);
+    const cashSales = sumBy('cash', 'vente');
+    const cashExpenses = sumBy('cash', 'depense');
+    const cashRefunds = sumBy('cash', 'remboursement');
+    const expectedCash = openingCashFund + cashSales - cashExpenses - cashRefunds;
+
+    const waveSales = sumBy('wave', 'vente');
+    const waveExpenses = sumBy('wave', 'depense');
+    const waveRefunds = sumBy('wave', 'remboursement');
+    const waveNet = waveSales - waveExpenses - waveRefunds;
+
+    const orangeMoneySales = sumBy('orange_money', 'vente');
+    const orangeMoneyExpenses = sumBy('orange_money', 'depense');
+    const orangeMoneyRefunds = sumBy('orange_money', 'remboursement');
+    const orangeMoneyNet = orangeMoneySales - orangeMoneyExpenses - orangeMoneyRefunds;
+
+    const uniqueOrderKeys = new Set<string>();
+    sessionTrxs
+      .filter((t) => t.type === 'vente' || !t.type)
+      .forEach((t) => {
+        uniqueOrderKeys.add(t.orderId || t.invoiceNumber || t.id);
+      });
+
+    return {
+      openingCashFund,
+      cashSales,
+      cashExpenses,
+      cashRefunds,
+      expectedCash,
+      waveSales,
+      waveExpenses,
+      waveRefunds,
+      waveNet,
+      orangeMoneySales,
+      orangeMoneyExpenses,
+      orangeMoneyRefunds,
+      orangeMoneyNet,
+      totalSales: cashSales + waveSales + orangeMoneySales,
+      ordersCount: uniqueOrderKeys.size,
+      transactionsCount: sessionTrxs.length,
+    };
+  }, [activeCashSession, transactions]);
+
   const createOrder = async (orderData: {
     clientName: string;
     clientPhone: string;
     deliveryAddress: string;
     isDelivery: boolean;
     deliveryDriverId?: string;
-    paymentMethod: PaymentMethod;
+    paymentMethod: OrderPaymentMethod;
+    payments?: PaymentSplit[];
     status: 'en_cours' | 'livre_paye';
     notes?: string;
     discount?: OrderDiscount;
@@ -2067,8 +2364,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error(errMsg);
     }
 
+    // Garde obligatoire : bloquer l'enregistrement des ventes si la caisse est fermée
+    if (!activeCashSession) {
+      throw new Error(
+        "CAISSE_FERMEE : La caisse est actuellement fermée. Ouvrez une session de caisse pour enregistrer une vente."
+      );
+    }
+
     const now = new Date();
-    const formattedDate = now.toISOString().replace('T', ' ').substring(0, 16);
+    const { date: todayDate, dateTime: formattedDate } = formatLocalDateTime(now);
     const orderSeq = String(orders.length + 1).padStart(3, '0');
     const orderId = `CMD-${now.getFullYear()}-${orderSeq}`;
     const invoiceNumber = `FAC-${now.getFullYear()}-${orderSeq}`;
@@ -2081,7 +2385,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const subtotalAmount = cartTotal;
     const discountAmount = orderData.discount ? Math.min(subtotalAmount, Math.max(0, orderData.discount.amount)) : 0;
-    const orderTotal = Math.max(0, subtotalAmount - discountAmount);
+    const orderTotal = Math.max(0, Math.round(subtotalAmount - discountAmount));
+
+    // Normalisation & validation des paiements (simple ou mixte)
+    const fallbackAtomicMethod: PaymentMethod =
+      orderData.paymentMethod === 'mixte' ? 'cash' : orderData.paymentMethod;
+    let normalizedSplits: PaymentSplit[];
+    if (orderData.payments && orderData.payments.length > 0) {
+      normalizedSplits = normalizePaymentSplits(orderData.payments);
+      const splitSum = normalizedSplits.reduce((acc, s) => acc + s.amount, 0);
+      if (orderTotal > 0 && splitSum !== orderTotal) {
+        throw new Error(
+          `Répartition de paiement invalide : total saisi (${splitSum.toLocaleString('fr-FR')} F) différent du net à payer (${orderTotal.toLocaleString('fr-FR')} F).`
+        );
+      }
+    } else {
+      normalizedSplits = orderTotal > 0 ? [{ method: fallbackAtomicMethod, amount: orderTotal }] : [];
+    }
+
+    const resolvedPaymentMethod: OrderPaymentMethod = resolveOrderPaymentMethod(
+      normalizedSplits,
+      fallbackAtomicMethod
+    );
 
     // Résolution multi-niveaux du boutiqueId pour garantir la persistance et l'isolation Firestore
     const targetBoutiqueId =
@@ -2114,7 +2439,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       subtotalAmount,
       ...(orderData.discount ? { discount: orderData.discount } : {}),
       totalAmount: orderTotal,
-      paymentMethod: orderData.paymentMethod,
+      paymentMethod: resolvedPaymentMethod,
+      payments: normalizedSplits,
       paymentStatus: orderData.status === 'livre_paye' ? 'solde' : 'en_attente',
       status: orderData.status,
       createdAt: formattedDate,
@@ -2122,6 +2448,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdBySellerId: currentUser.id,
       createdBySellerName: currentUser.name,
       notes: orderData.notes || '',
+      cashSessionId: activeCashSession.id,
       boutiqueId: targetBoutiqueId,
     };
 
@@ -2144,7 +2471,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ordersCount: newOrdersCount,
         loyaltyPoints: existingClient.loyaltyPoints + earnedPoints,
         loyaltyTier: newTotalSpent >= 120000 || newOrdersCount >= 3 ? 'vip' : newTotalSpent >= 50000 ? 'fidele' : 'nouveau',
-        lastOrderDate: now.toISOString().substring(0, 10),
+        lastOrderDate: todayDate,
         boutiqueId: targetBoutiqueId,
       };
     } else {
@@ -2158,32 +2485,44 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         loyaltyTier: 'nouveau',
         loyaltyPoints: earnedPoints,
         favoriteCategory: cart[0]?.category || 'robes',
-        createdAt: now.toISOString().substring(0, 10),
-        lastOrderDate: now.toISOString().substring(0, 10),
+        createdAt: todayDate,
+        lastOrderDate: todayDate,
         boutiqueId: targetBoutiqueId,
       };
     }
 
-    // Transaction record if settled immediately
-    let transactionRecord: Transaction | undefined = undefined;
-    if (orderData.status === 'livre_paye') {
-      const discountTag = orderData.discount ? ` [Remise: -${orderData.discount.amount.toLocaleString('fr-FR')} F]` : '';
-      const itemsSummary = cart.map((ci) => `${ci.quantity}x ${ci.clothingName} (${ci.size})`).join(', ') + discountTag;
-      transactionRecord = {
-        id: `TRX-${Date.now()}`,
-        orderId: newOrder.id,
-        invoiceNumber: newOrder.invoiceNumber,
-        amount: orderTotal,
-        paymentMethod: orderData.paymentMethod,
-        clientName: orderData.clientName,
-        clientPhone: orderData.clientPhone,
-        deliveryDriverName: driverName,
-        sellerName: currentUser.name,
-        timestamp: formattedDate,
-        itemsSummary,
-        type: 'vente',
-        boutiqueId: targetBoutiqueId,
-      };
+    // Une ligne de transaction atomique par moyen de paiement non nul (aucun double comptage)
+    const transactionRecords: Transaction[] = [];
+    if (orderData.status === 'livre_paye' && normalizedSplits.length > 0) {
+      const discountTag = orderData.discount
+        ? ` [Remise: -${orderData.discount.amount.toLocaleString('fr-FR')} F]`
+        : '';
+      const isSplit = normalizedSplits.length > 1;
+      const splitTag = isSplit ? ` [Paiement mixte: ${formatPaymentSplitsSummary(normalizedSplits)}]` : '';
+      const itemsSummary =
+        cart.map((ci) => `${ci.quantity}x ${ci.clothingName} (${ci.size})`).join(', ') +
+        discountTag +
+        splitTag;
+      const baseTs = Date.now();
+      normalizedSplits.forEach((leg, idx) => {
+        transactionRecords.push({
+          id: isSplit ? `TRX-${baseTs}-${idx + 1}` : `TRX-${baseTs}`,
+          orderId: newOrder.id,
+          invoiceNumber: newOrder.invoiceNumber,
+          amount: leg.amount,
+          paymentMethod: leg.method,
+          clientName: orderData.clientName,
+          clientPhone: orderData.clientPhone,
+          deliveryDriverName: driverName,
+          sellerName: currentUser.name,
+          timestamp: formattedDate,
+          itemsSummary,
+          type: 'vente',
+          cashSessionId: activeCashSession.id,
+          isSplitPart: isSplit,
+          boutiqueId: targetBoutiqueId,
+        });
+      });
     }
 
     // If in demo mode (unauthenticated), update local state directly
@@ -2212,8 +2551,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             : [clientRecord, ...prev];
         });
       }
-      if (transactionRecord) {
-        setTransactions((prev) => [transactionRecord, ...prev]);
+      if (transactionRecords.length > 0) {
+        setTransactions((prev) => [...transactionRecords, ...prev]);
       }
     } else {
       // ATOMIC EXECUTION IN CLOUD FIRESTORE
@@ -2221,7 +2560,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         order: newOrder,
         cartItems: cart,
         boutiqueId: targetBoutiqueId,
-        transactionRecord,
+        transactionRecords,
         clientRecord,
       });
     }
@@ -2235,9 +2574,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return newOrder;
   };
 
-  const markOrderDeliveredAndPaid = async (orderId: string, customPaymentMethod?: PaymentMethod) => {
+  const markOrderDeliveredAndPaid = async (
+    orderId: string,
+    customPaymentMethod?: OrderPaymentMethod,
+    customPayments?: PaymentSplit[]
+  ) => {
     if (!hasPermission('sales.create') && !hasPermission('sales.cancel')) {
       throw new Error("PERMISSION_DENIED : Droits d'encaissement de commande insuffisants.");
+    }
+
+    // Garde obligatoire : bloquer l'encaissement livraison si la caisse est fermée
+    if (!activeCashSession) {
+      throw new Error(
+        "CAISSE_FERMEE : La caisse est actuellement fermée. Ouvrez la caisse avant d'encaisser cette commande."
+      );
     }
 
     const targetOrder = orders.find((o) => o.id === orderId);
@@ -2250,25 +2600,54 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       (boutiques.length > 0 ? boutiques[0].id : '') ||
       '';
 
-    const now = new Date();
-    const formattedDate = now.toISOString().replace('T', ' ').substring(0, 16);
-    const finalPaymentMethod = customPaymentMethod || targetOrder.paymentMethod;
+    const { dateTime: formattedDate } = formatLocalDateTime(new Date());
+    const expectedTotal = Math.max(0, Math.round(Number(targetOrder.totalAmount) || 0));
+
+    let normalizedSplits: PaymentSplit[];
+    if (customPayments && customPayments.length > 0) {
+      normalizedSplits = normalizePaymentSplits(customPayments);
+      const splitSum = normalizedSplits.reduce((acc, s) => acc + s.amount, 0);
+      if (expectedTotal > 0 && splitSum !== expectedTotal) {
+        throw new Error(
+          `Répartition de paiement invalide : total saisi (${splitSum.toLocaleString('fr-FR')} F) différent du montant de la commande (${expectedTotal.toLocaleString('fr-FR')} F).`
+        );
+      }
+    } else if (customPaymentMethod && customPaymentMethod !== 'mixte') {
+      normalizedSplits = expectedTotal > 0 ? [{ method: customPaymentMethod, amount: expectedTotal }] : [];
+    } else {
+      normalizedSplits = getOrderPaymentSplits(targetOrder);
+    }
+
+    const fallbackAtomic: PaymentMethod =
+      customPaymentMethod && customPaymentMethod !== 'mixte'
+        ? customPaymentMethod
+        : targetOrder.paymentMethod !== 'mixte'
+        ? targetOrder.paymentMethod
+        : 'cash';
+
+    const finalPaymentMethod: OrderPaymentMethod = resolveOrderPaymentMethod(
+      normalizedSplits,
+      fallbackAtomic
+    );
 
     const driverName =
       currentUser.role === 'delivery'
         ? currentUser.name
         : targetOrder.deliveryDriverName || currentUser.name;
 
-    const itemsSummary = targetOrder.items
-      .map((i) => `${i.quantity}x ${i.clothingName} (${i.size})`)
-      .join(', ');
+    const isSplit = normalizedSplits.length > 1;
+    const splitTag = isSplit ? ` [Paiement mixte: ${formatPaymentSplitsSummary(normalizedSplits)}]` : '';
+    const itemsSummary =
+      targetOrder.items.map((i) => `${i.quantity}x ${i.clothingName} (${i.size})`).join(', ') +
+      splitTag;
 
-    const newTransaction: Transaction = {
-      id: `TRX-${Date.now()}`,
+    const baseTs = Date.now();
+    const transactionRecords: Transaction[] = normalizedSplits.map((leg, idx) => ({
+      id: isSplit ? `TRX-${baseTs}-${idx + 1}` : `TRX-${baseTs}`,
       orderId: targetOrder.id,
       invoiceNumber: targetOrder.invoiceNumber,
-      amount: targetOrder.totalAmount,
-      paymentMethod: finalPaymentMethod,
+      amount: leg.amount,
+      paymentMethod: leg.method,
       clientName: targetOrder.clientName,
       clientPhone: targetOrder.clientPhone,
       deliveryDriverName: driverName,
@@ -2276,8 +2655,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       timestamp: formattedDate,
       itemsSummary,
       type: 'vente',
+      cashSessionId: activeCashSession.id,
+      isSplitPart: isSplit,
       boutiqueId: targetBoutiqueId,
-    };
+    }));
 
     if (!firebaseUser) {
       setOrders((prev) =>
@@ -2288,20 +2669,26 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 status: 'livre_paye',
                 paymentStatus: 'solde',
                 paymentMethod: finalPaymentMethod,
+                payments: normalizedSplits,
+                cashSessionId: activeCashSession.id,
                 deliveredAt: formattedDate,
                 deliveryDriverName: driverName,
               }
             : o
         )
       );
-      setTransactions((prev) => [newTransaction, ...prev]);
+      if (transactionRecords.length > 0) {
+        setTransactions((prev) => [...transactionRecords, ...prev]);
+      }
     } else {
       await settleOrderInFirestore({
         orderId,
         deliveredAt: formattedDate,
         driverName,
         paymentMethod: finalPaymentMethod,
-        transactionRecord: newTransaction,
+        payments: normalizedSplits,
+        cashSessionId: activeCashSession.id,
+        transactionRecords,
         boutiqueId: targetBoutiqueId,
       });
     }
@@ -2441,6 +2828,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       expenseCategory: data.expenseCategory,
       clientName: data.beneficiary || 'Fournisseur / Prestataire',
       sellerName: currentUser.name,
+      ...(activeCashSession ? { cashSessionId: activeCashSession.id } : {}),
       boutiqueId: currentBoutique.id,
     };
 
@@ -2516,16 +2904,197 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   // --------------------------------------------------------------------------
-  // 9. CASH REGISTER CLOSING (Z DE CAISSE)
+  // 9. CASH REGISTER SESSIONS & CLOSING (OUVERTURE / Z DE CAISSE)
   // --------------------------------------------------------------------------
+
+  const openCashSession = async (data: {
+    openingCashFund: number;
+    openingInputMode: CashCountingMode;
+    openingCountBreakdown?: CashCountBreakdown;
+    openingNotes?: string;
+  }): Promise<CashRegisterSession> => {
+    if (activeCashSession) {
+      throw new Error(
+        `Une session de caisse (${activeCashSession.sessionNumber}) est déjà ouverte pour cette boutique.`
+      );
+    }
+
+    const targetBoutiqueId =
+      currentBoutique?.id ||
+      currentUser?.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '') ||
+      '';
+
+    if (!targetBoutiqueId) {
+      throw new Error('Aucune boutique active sélectionnée.');
+    }
+
+    const sanitizedFund = Math.max(0, Math.round(Number(data.openingCashFund) || 0));
+    const now = new Date();
+    const { date: dateStr, dateTime: openedAt } = formatLocalDateTime(now);
+    const seq = String(cashSessions.length + 1).padStart(3, '0');
+    const sessionNumber = `CS-${now.getFullYear()}-${seq}`;
+
+    const newSession: CashRegisterSession = {
+      id: `csess-${Date.now()}`,
+      storeId: targetBoutiqueId,
+      sessionNumber,
+      date: dateStr,
+      status: 'open',
+      openedAt,
+      openedByUserId: currentUser.id,
+      openedByUserName: currentUser.name,
+      openedByUserRole: currentUser.role,
+      openingCashFund: sanitizedFund,
+      openingInputMode: data.openingInputMode,
+      ...(data.openingInputMode === 'denominations' && data.openingCountBreakdown
+        ? { openingCountBreakdown: data.openingCountBreakdown }
+        : {}),
+      ...(data.openingNotes?.trim() ? { openingNotes: data.openingNotes.trim() } : {}),
+    };
+
+    setCashSessions((prev) => [newSession, ...prev]);
+    if (firebaseUser) {
+      await saveCashSessionToFirestore(newSession);
+    }
+
+    const log: AuditLog = {
+      id: `log-${Date.now()}`,
+      timestamp: openedAt,
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Ouverture de caisse',
+      details: `Session ${sessionNumber} ouverte avec un fond de caisse initial de ${sanitizedFund.toLocaleString('fr-FR')} FCFA (${
+        data.openingInputMode === 'denominations' ? 'billetage détaillé' : 'montant direct'
+      }).`,
+      boutiqueId: targetBoutiqueId,
+    };
+    setAuditLogs((prev) => [log, ...prev]);
+    if (firebaseUser) {
+      saveAuditLogToFirestore(log).catch(() => {});
+    }
+
+    return newSession;
+  };
+
+  const closeCashSession = async (data: {
+    countingMode: CashCountingMode;
+    countedCash: CashCountBreakdown;
+    actualCashTotal: number;
+    waveConfirmed: boolean;
+    orangeMoneyConfirmed: boolean;
+    notes?: string;
+  }): Promise<CashRegisterClosing> => {
+    if (!activeCashSession) {
+      throw new Error('Aucune session de caisse ouverte à clôturer.');
+    }
+
+    const actualCash = Math.max(0, Math.round(Number(data.actualCashTotal) || 0));
+    const expectedCash = Math.round(activeSessionSummary.expectedCash);
+    const cashDifference = actualCash - expectedCash;
+    const trimmedNotes = (data.notes || '').trim();
+
+    if (cashDifference !== 0 && trimmedNotes.length === 0) {
+      throw new Error(
+        `Une justification est obligatoire lorsqu'un écart de caisse est constaté (${
+          cashDifference > 0 ? '+' : ''
+        }${cashDifference.toLocaleString('fr-FR')} FCFA).`
+      );
+    }
+
+    const now = new Date();
+    const { date: dateStr, dateTime: closedAt } = formatLocalDateTime(now);
+    const seq = String(cashRegisterClosings.length + 1).padStart(3, '0');
+    const closingNumber = `Z-${now.getFullYear()}-${seq}`;
+    const closingId = `clos-${Date.now()}`;
+    const status: 'equilibre' | 'excedent' | 'manquant' =
+      cashDifference === 0 ? 'equilibre' : cashDifference > 0 ? 'excedent' : 'manquant';
+
+    const newClosing: CashRegisterClosing = {
+      id: closingId,
+      storeId: activeCashSession.storeId,
+      sessionId: activeCashSession.id,
+      sessionNumber: activeCashSession.sessionNumber,
+      closingNumber,
+      date: dateStr,
+      openedAt: activeCashSession.openedAt,
+      openedByUserName: activeCashSession.openedByUserName,
+      closedAt,
+      closedByUserId: currentUser.id,
+      closedByUserName: currentUser.name,
+      closedByUserRole: currentUser.role,
+      openingCashFund: activeSessionSummary.openingCashFund,
+      countingMode: data.countingMode,
+      theoreticalCash: activeSessionSummary.cashSales,
+      theoreticalCashExpenses: activeSessionSummary.cashExpenses,
+      theoreticalCashRefunds: activeSessionSummary.cashRefunds,
+      expectedCashTotal: expectedCash,
+      theoreticalWave: activeSessionSummary.waveSales,
+      waveExpenses: activeSessionSummary.waveExpenses,
+      theoreticalOrangeMoney: activeSessionSummary.orangeMoneySales,
+      orangeMoneyExpenses: activeSessionSummary.orangeMoneyExpenses,
+      theoreticalTotalRevenue: activeSessionSummary.totalSales,
+      ordersCount: activeSessionSummary.ordersCount,
+      countedCash:
+        data.countingMode === 'denominations' ? data.countedCash : { ...EMPTY_CASH_BREAKDOWN },
+      actualCashTotal: actualCash,
+      waveConfirmed: data.waveConfirmed,
+      orangeMoneyConfirmed: data.orangeMoneyConfirmed,
+      cashDifference,
+      status,
+      ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+    };
+
+    const closedSessionUpdates: Partial<CashRegisterSession> = {
+      status: 'closed',
+      closedAt,
+      closedByUserId: currentUser.id,
+      closedByUserName: currentUser.name,
+      closingId,
+    };
+
+    setCashRegisterClosings((prev) => [newClosing, ...prev]);
+    setCashSessions((prev) =>
+      prev.map((s) => (s.id === activeCashSession.id ? { ...s, ...closedSessionUpdates } : s))
+    );
+
+    if (firebaseUser) {
+      await closeCashSessionWithTicketZ(activeCashSession.id, newClosing, closedSessionUpdates);
+    }
+
+    const diffLabel =
+      cashDifference === 0
+        ? 'Caisse conforme (écart 0 FCFA)'
+        : cashDifference > 0
+        ? `Excédent de +${cashDifference.toLocaleString('fr-FR')} FCFA — Justification : ${trimmedNotes}`
+        : `Manquant de ${cashDifference.toLocaleString('fr-FR')} FCFA — Justification : ${trimmedNotes}`;
+
+    const log: AuditLog = {
+      id: `log-${Date.now() + 1}`,
+      timestamp: closedAt,
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Fermeture de caisse (Ticket Z)',
+      details: `${closingNumber} (${activeCashSession.sessionNumber}) — Cash attendu : ${expectedCash.toLocaleString('fr-FR')} F | Compté : ${actualCash.toLocaleString('fr-FR')} F | ${diffLabel}.`,
+      boutiqueId: activeCashSession.storeId,
+    };
+    setAuditLogs((prev) => [log, ...prev]);
+    if (firebaseUser) {
+      saveAuditLogToFirestore(log).catch(() => {});
+    }
+
+    try {
+      confetti({ particleCount: 60, spread: 70, origin: { y: 0.5 } });
+    } catch {}
+
+    return newClosing;
+  };
 
   const addCashRegisterClosing = async (
     closingData: Omit<CashRegisterClosing, 'id' | 'closingNumber' | 'closedAt' | 'closedByUserId' | 'closedByUserName' | 'closedByUserRole'>
   ): Promise<CashRegisterClosing> => {
     const now = new Date();
-    const dateStr = now.toISOString().substring(0, 10);
-    const timeStr = now.toTimeString().substring(0, 5);
-    const closedAt = `${dateStr} ${timeStr}`;
+    const { dateTime: closedAt } = formatLocalDateTime(now);
     const seq = String(cashRegisterClosings.length + 1).padStart(3, '0');
     const closingNumber = `Z-${now.getFullYear()}-${seq}`;
 
@@ -2555,12 +3124,30 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // --------------------------------------------------------------------------
 
   const setCurrentBoutique = (boutique: BoutiqueTenant) => {
+    if (boutique.id !== currentBoutique?.id) {
+      setCart([]);
+      setActiveInvoiceOrder(null);
+    }
     setCurrentBoutiqueState(boutique);
     localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, boutique.id);
     setIsSuperAdminViewOpenState(false);
     try {
       localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
     } catch {}
+    if (currentUser && currentUser.id && currentUser.id !== 'guest') {
+      const mergedStoreIds = Array.from(
+        new Set([...(currentUser.storeIds || []), ...(currentUser.boutiqueId ? [currentUser.boutiqueId] : []), boutique.id])
+      );
+      if (currentUser.boutiqueId !== boutique.id || mergedStoreIds.length !== (currentUser.storeIds || []).length) {
+        const updatedUser: UserAccount = {
+          ...currentUser,
+          boutiqueId: boutique.id,
+          storeIds: mergedStoreIds,
+        };
+        setCurrentUserState(updatedUser);
+        saveUserProfileToFirestore(updatedUser).catch(() => {});
+      }
+    }
   };
 
   const registerBoutique = async (data: {
@@ -2572,8 +3159,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }): Promise<BoutiqueTenant> => {
     const now = new Date();
     const expiry = new Date(now.getTime() + 14 * 86400000);
+    const ownerUid = auth.currentUser?.uid || currentUser.id;
+    const ownerEmailClean = (auth.currentUser?.email || currentUser.email || '').trim().toLowerCase();
+
     const newBoutique: BoutiqueTenant = {
-      id: `btq-${Date.now()}`,
+      id: `btq-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       name: data.name,
       city: data.city || 'Dakar',
       country: data.country || 'Sénégal',
@@ -2585,10 +3175,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       daysRemaining: 14,
       autoRenew: true,
       createdAt: now.toISOString().substring(0, 10),
-      ownerId: currentUser.id,
+      ownerId: ownerUid,
       ownerName: currentUser.name,
-      ownerEmail: currentUser.email,
+      ownerEmail: ownerEmailClean,
     };
+
+    setCart([]);
+    setActiveInvoiceOrder(null);
 
     setBoutiques((prev) => {
       const updated = [newBoutique, ...prev.filter((b) => b.id !== newBoutique.id)];
@@ -2599,24 +3192,47 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
     setCurrentBoutiqueState(newBoutique);
     localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, newBoutique.id);
-    
-    // Mettre à jour et enregistrer le profil utilisateur avec le nouveau boutiqueId
+
+    // Conserver toutes les boutiques dans storeIds tout en pointant boutiqueId sur la boutique active
+    const mergedStoreIds = Array.from(
+      new Set([
+        ...(currentUser.storeIds || []),
+        ...(currentUser.boutiqueId ? [currentUser.boutiqueId] : []),
+        ...boutiques.map((b) => b.id),
+        newBoutique.id,
+      ].filter(Boolean))
+    );
+
     const updatedUser: UserAccount = {
       ...currentUser,
+      id: ownerUid,
       boutiqueId: newBoutique.id,
+      storeIds: mergedStoreIds,
     };
     setCurrentUserState(updatedUser);
     try {
       localStorage.setItem(STORAGE_KEYS.CURRENT_USER_ID, updatedUser.id);
     } catch {}
 
-    try {
-      await saveBoutiqueToFirestore(newBoutique);
-      await saveUserProfileToFirestore(updatedUser);
-      console.log('⚡ [registerBoutique] Boutique et profil utilisateur synchronisés dans Firestore:', newBoutique.id);
-    } catch (fsErr) {
-      console.warn('[Firestore Boutique Save Notice]', fsErr);
-    }
+    const ownerMember: StoreMember = {
+      id: `mem-${newBoutique.id}-${ownerUid}`,
+      storeId: newBoutique.id,
+      userId: ownerUid,
+      name: currentUser.name,
+      email: ownerEmailClean,
+      phone: currentUser.phone || data.phone,
+      role: 'owner',
+      title: 'Propriétaire & Fondateur',
+      avatar: currentUser.avatar || '👑',
+      status: 'active',
+      joinedAt: now.toISOString().substring(0, 10),
+    };
+    setStoreMembers([ownerMember]);
+
+    await saveBoutiqueToFirestore(newBoutique);
+    await saveUserProfileToFirestore(updatedUser);
+    await saveStoreMemberToFirestore(ownerMember);
+    console.log('⚡ [registerBoutique] Boutique, membre propriétaire et storeIds synchronisés dans Firestore:', newBoutique.id);
 
     return newBoutique;
   };
@@ -2675,6 +3291,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setTransactions([]);
     setAuditLogs([]);
     setCashRegisterClosings([]);
+    setCashSessions([]);
     setCart([]);
   };
 
@@ -2682,13 +3299,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // 11. GESTION DES RÔLES ET PERMISSIONS PAR LE PROPRIÉTAIRE (Section 4 RBAC)
   // --------------------------------------------------------------------------
 
-  const inviteEmployee = (data: { email: string; name: string; role: UserRole; permissions: PermissionKey[] }) => {
+  const inviteEmployee = async (data: { email: string; name: string; role: UserRole; permissions: PermissionKey[] }) => {
     if (!hasPermission('members.invite')) {
       throw new Error("PERMISSION_DENIED : Vous n'avez pas l'autorisation d'inviter des collaborateurs (permission 'members.invite' requise).");
     }
+    if (!currentBoutique?.id) {
+      throw new Error("Aucune boutique active n'est sélectionnée.");
+    }
 
     // Inviolable: aucun utilisateur ne peut devenir owner ou platform_admin depuis l'interface ordinaire
-    if (data.role === 'owner' || data.role === 'platform_admin') {
+    if (data.role === 'owner' || data.role === 'platform_admin' || data.role === 'superadmin') {
       throw new Error("VIOLATION_SÉCURITÉ : Il est strictement interdit d'inviter un utilisateur avec le rôle 'owner' ou 'platform_admin'.");
     }
 
@@ -2699,11 +3319,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const token = generateSecureToken(16);
     const newInvitation: StoreInvitation = {
-      id: `inv-${Date.now()}`,
+      id: `inv-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       storeId: currentBoutique.id,
       storeName: currentBoutique.name,
-      email: data.email.toLowerCase(),
-      name: data.name,
+      email: data.email.trim().toLowerCase(),
+      name: data.name.trim(),
       role: data.role,
       permissions: sanitizedPermissions,
       token,
@@ -2712,16 +3332,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       invitedBy: currentUser.name,
       createdAt: new Date().toISOString(),
     };
-    setInvitations((prev) => [newInvitation, ...prev]);
+
+    await saveInvitationToFirestore(newInvitation);
+    setInvitations((prev) => [newInvitation, ...prev.filter((i) => i.id !== newInvitation.id)]);
     return newInvitation;
   };
 
-  const updateMemberRoleAndPermissions = (memberId: string, role: UserRole, permissions: PermissionKey[]) => {
+  const updateMemberRoleAndPermissions = async (memberId: string, role: UserRole, permissions: PermissionKey[]) => {
     if (!hasPermission('members.update_role')) {
       throw new Error("PERMISSION_DENIED : Vous n'avez pas la permission de modifier les rôles (permission 'members.update_role' requise).");
     }
 
-    const target = storeMembers.find((m) => m.id === memberId);
+    const target = storeMembers.find((m) => m.id === memberId && m.storeId === currentBoutique.id);
     if (!target) return;
 
     // Règle 4 : Un employé ne peut jamais modifier ses propres permissions ni s'accorder des droits supérieurs
@@ -2730,7 +3352,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     // Règle 4 : Interdiction d'attribuer le rôle owner ou platform_admin
-    if (role === 'owner' || role === 'platform_admin') {
+    if (role === 'owner' || role === 'platform_admin' || role === 'superadmin') {
       throw new Error("VIOLATION_SÉCURITÉ : Impossible d'attribuer le rôle 'owner' ou 'platform_admin' à un employé.");
     }
 
@@ -2749,46 +3371,49 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       (p) => !['store.billing', 'manage_subscription'].includes(p)
     );
 
+    const updatedMember: StoreMember = {
+      ...target,
+      role,
+      customPermissions: sanitizedPermissions,
+    };
+
+    await saveStoreMemberToFirestore(updatedMember);
     setStoreMembers((prev) =>
-      prev.map((m) =>
-        m.id === memberId ? { ...m, role, customPermissions: sanitizedPermissions } : m
-      )
+      prev.map((m) => (m.id === memberId ? updatedMember : m))
     );
   };
 
-  const toggleMemberStatus = (memberId: string) => {
+  const toggleMemberStatus = async (memberId: string) => {
     if (!hasPermission('members.suspend')) {
       throw new Error("PERMISSION_DENIED : Permission 'members.suspend' requise pour suspendre un employé.");
     }
 
-    const target = storeMembers.find((m) => m.id === memberId);
+    const target = storeMembers.find((m) => m.id === memberId && m.storeId === currentBoutique.id);
     if (!target) return;
 
-    // Interdiction de se suspendre soi-même
     if (target.userId === currentUser.id) {
       throw new Error("VIOLATION_SÉCURITÉ : Impossible de suspendre votre propre compte.");
     }
 
-    // Interdiction de suspendre le propriétaire
     if (target.role === 'owner') {
       throw new Error("VIOLATION_SÉCURITÉ : Impossible de suspendre le propriétaire de la boutique.");
     }
 
     const newStatus = target.status === 'active' ? 'suspended' : 'active';
+    const updatedMember: StoreMember = { ...target, status: newStatus };
 
+    await saveStoreMemberToFirestore(updatedMember);
     setStoreMembers((prev) =>
-      prev.map((m) =>
-        m.id === memberId ? { ...m, status: newStatus } : m
-      )
+      prev.map((m) => (m.id === memberId ? updatedMember : m))
     );
   };
 
-  const removeMember = (memberId: string) => {
+  const removeMember = async (memberId: string) => {
     if (!hasPermission('members.remove')) {
       throw new Error("PERMISSION_DENIED : Permission 'members.remove' requise pour retirer un employé.");
     }
 
-    const target = storeMembers.find((m) => m.id === memberId);
+    const target = storeMembers.find((m) => m.id === memberId && m.storeId === currentBoutique.id);
     if (!target) return;
 
     if (target.userId === currentUser.id) {
@@ -2799,21 +3424,66 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error("VIOLATION_SÉCURITÉ : Impossible de supprimer le propriétaire de la boutique.");
     }
 
+    await deleteStoreMemberFromFirestore(target);
     setStoreMembers((prev) => prev.filter((m) => m.id !== memberId));
   };
 
-  const cancelInvitation = (invitationId: string) => {
+  const cancelInvitation = async (invitationId: string) => {
     if (!hasPermission('members.invite')) {
       throw new Error("PERMISSION_DENIED : Permission requise.");
     }
+    await deleteInvitationFromFirestore(invitationId);
     setInvitations((prev) => prev.filter((i) => i.id !== invitationId));
   };
 
   const acceptInvitation = async (token: string) => {
-    const inv = invitations.find((i) => i.token === token.trim() && i.status === 'pending');
+    const cleanToken = token.trim();
+    let inv = invitations.find((i) => i.token === cleanToken && i.status === 'pending') || null;
+    if (!inv && auth.currentUser) {
+      inv = await findInvitationByTokenFromFirestore(cleanToken, auth.currentUser.email);
+    }
     if (!inv) {
       return { success: false, message: "Code d'invitation invalide ou déjà utilisé." };
     }
+
+    if (auth.currentUser && currentUser.id !== 'guest') {
+      const uid = auth.currentUser.uid;
+      const newMember: StoreMember = {
+        id: `mem-${inv.storeId}-${uid}`,
+        storeId: inv.storeId,
+        userId: uid,
+        name: currentUser.name || inv.name,
+        email: (auth.currentUser.email || currentUser.email || inv.email).trim().toLowerCase(),
+        phone: currentUser.phone || '+221 77 000 00 00',
+        role: inv.role,
+        title: inv.role,
+        avatar: currentUser.avatar || '👤',
+        customPermissions: inv.permissions,
+        status: 'active',
+        joinedAt: new Date().toISOString().substring(0, 10),
+        invitationId: inv.id,
+      };
+
+      const acceptedInv: StoreInvitation = { ...inv, status: 'accepted' };
+      await saveInvitationToFirestore(acceptedInv);
+      await saveStoreMemberToFirestore(newMember);
+
+      const updatedUser: UserAccount = {
+        ...currentUser,
+        boutiqueId: inv.storeId,
+        storeIds: Array.from(new Set([...(currentUser.storeIds || []), inv.storeId])),
+      };
+      setCurrentUserState(updatedUser);
+      await saveUserProfileToFirestore(updatedUser);
+
+      const joinedBtqs = await findBoutiquesByEmailOrId(updatedUser.email, uid);
+      if (joinedBtqs.length > 0) {
+        setBoutiques(joinedBtqs);
+        const target = joinedBtqs.find((b) => b.id === inv!.storeId);
+        if (target) setCurrentBoutique(target);
+      }
+    }
+
     return { success: true, message: `Bienvenue dans l'équipe de ${inv.storeName} !` };
   };
 
@@ -3448,6 +4118,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setTransactions([]);
     setAuditLogs([]);
     setCashRegisterClosings([]);
+    setCashSessions([]);
     setStoreMembers([]);
     setInvitations([]);
     setCart([]);
@@ -3738,6 +4409,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         financialStats,
         addExpense,
         deleteExpense,
+        cashSessions,
+        activeCashSession,
+        activeSessionSummary,
+        openCashSession,
+        closeCashSession,
         cashRegisterClosings,
         addCashRegisterClosing,
         auditLogs,

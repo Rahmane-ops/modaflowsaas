@@ -21,15 +21,21 @@ import {
   Order, 
   Client, 
   Transaction, 
-  CashRegisterClosing, 
+  CashRegisterClosing,
+  CashRegisterSession,
   AuditLog, 
   UserAccount,
-  PaymentMethod,
-  OrderItem
+  OrderPaymentMethod,
+  PaymentSplit,
+  OrderItem,
+  StoreMember,
+  StoreInvitation
 } from '../types';
 
+const SUPER_ADMIN_EMAIL = 'abdourahmanebathily1@gmail.com';
+
 /**
- * Real-time listener for user's boutiques
+ * Real-time listener for user's boutiques (strictly multi-tenant safe for Firestore rules)
  */
 export const subscribeToUserBoutiques = (
   userId: string,
@@ -42,38 +48,118 @@ export const subscribeToUserBoutiques = (
     return () => {};
   }
   const cleanEmail = (userEmail || '').trim().toLowerCase();
-  const isSuper = cleanEmail === 'abdourahmanebathily1@gmail.com';
+  const isSuper = cleanEmail === SUPER_ADMIN_EMAIL;
 
   try {
     const boutiquesCol = collection(db, 'boutiques');
-    // Listen to boutiques
-    const unsub = onSnapshot(
-      boutiquesCol,
-      (snapshot) => {
-        const list: BoutiqueTenant[] = [];
-        snapshot.forEach((d) => {
-          const data = d.data() as BoutiqueTenant;
-          const bOwnerEmail = (data.ownerEmail || '').trim().toLowerCase();
-          const bOwnerId = data.ownerId;
-          // Filter: include boutiques owned by this user or email, or linked via profile (superadmin sees all)
-          if (
-            isSuper || 
-            bOwnerId === userId || 
-            (cleanEmail && bOwnerEmail === cleanEmail) ||
-            (preferredBoutiqueId && d.id === preferredBoutiqueId)
-          ) {
-            list.push({ ...data, id: d.id });
-          }
-        });
-        onUpdate(list);
-      },
-      (error) => {
-        if (!auth.currentUser) return;
-        console.error('Error fetching boutiques:', error);
-        if (onError) onError(error);
-      }
+
+    // SuperAdmin: full platform list
+    if (isSuper) {
+      return onSnapshot(
+        boutiquesCol,
+        (snapshot) => {
+          const list: BoutiqueTenant[] = [];
+          snapshot.forEach((d) => {
+            list.push({ ...(d.data() as BoutiqueTenant), id: d.id });
+          });
+          onUpdate(list);
+        },
+        (error) => {
+          if (!auth.currentUser) return;
+          console.error('Error fetching boutiques:', error);
+          if (onError) onError(error);
+        }
+      );
+    }
+
+    // Standard multi-boutique user: combine ownerId, ownerEmail, and store_members queries
+    const ownedByIdMap = new Map<string, BoutiqueTenant>();
+    const ownedByEmailMap = new Map<string, BoutiqueTenant>();
+    const memberStoresMap = new Map<string, BoutiqueTenant>();
+
+    const emitMerged = () => {
+      const merged = new Map<string, BoutiqueTenant>();
+      ownedByIdMap.forEach((b, id) => merged.set(id, b));
+      ownedByEmailMap.forEach((b, id) => merged.set(id, b));
+      memberStoresMap.forEach((b, id) => merged.set(id, b));
+      onUpdate(Array.from(merged.values()));
+    };
+
+    const unsubs: Unsubscribe[] = [];
+
+    const qByOwnerId = query(boutiquesCol, where('ownerId', '==', userId));
+    unsubs.push(
+      onSnapshot(
+        qByOwnerId,
+        (snapshot) => {
+          ownedByIdMap.clear();
+          snapshot.forEach((d) => {
+            ownedByIdMap.set(d.id, { ...(d.data() as BoutiqueTenant), id: d.id });
+          });
+          emitMerged();
+        },
+        (err) => {
+          if (!auth.currentUser) return;
+          if (onError) onError(err);
+        }
+      )
     );
-    return unsub;
+
+    if (cleanEmail) {
+      const qByOwnerEmail = query(boutiquesCol, where('ownerEmail', '==', cleanEmail));
+      unsubs.push(
+        onSnapshot(
+          qByOwnerEmail,
+          (snapshot) => {
+            ownedByEmailMap.clear();
+            snapshot.forEach((d) => {
+              ownedByEmailMap.set(d.id, { ...(d.data() as BoutiqueTenant), id: d.id });
+            });
+            emitMerged();
+          },
+          (err) => {
+            if (!auth.currentUser) return;
+            if (onError) onError(err);
+          }
+        )
+      );
+    }
+
+    // Also resolve boutiques where the user is an invited/assigned team member
+    const membersCol = collection(db, 'store_members');
+    const qMembersByUid = query(membersCol, where('userId', '==', userId));
+    unsubs.push(
+      onSnapshot(
+        qMembersByUid,
+        async (snapshot) => {
+          const storeIds = new Set<string>();
+          snapshot.forEach((d) => {
+            const sId = d.data()?.storeId;
+            if (sId) storeIds.add(sId);
+          });
+          if (preferredBoutiqueId) storeIds.add(preferredBoutiqueId);
+
+          memberStoresMap.clear();
+          await Promise.all(
+            Array.from(storeIds).map(async (sId) => {
+              if (ownedByIdMap.has(sId) || ownedByEmailMap.has(sId)) return;
+              try {
+                const bSnap = await getDoc(doc(db, 'boutiques', sId));
+                if (bSnap.exists()) {
+                  memberStoresMap.set(bSnap.id, { ...(bSnap.data() as BoutiqueTenant), id: bSnap.id });
+                }
+              } catch {}
+            })
+          );
+          emitMerged();
+        },
+        () => {}
+      )
+    );
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
   } catch (err) {
     console.error('Failed to set up boutique subscription:', err);
     return () => {};
@@ -102,15 +188,23 @@ export const findBoutiquesByEmailOrId = async (
   if (auth.currentUser) {
     const targetUid = userId || auth.currentUser.uid;
 
-    // Tier 1: Check direct User Profile Document in Firestore
+    // Tier 1: Check direct User Profile Document in Firestore (boutiqueId + storeIds)
     if (targetUid) {
       try {
         const uDocRef = doc(db, 'users', targetUid);
         const uDoc = await getDoc(uDocRef);
         if (uDoc.exists()) {
           const uData = uDoc.data();
-          const bId = uData?.boutiqueId;
-          if (bId) {
+          const candidateIds = new Set<string>();
+          if (typeof uData?.boutiqueId === 'string' && uData.boutiqueId) {
+            candidateIds.add(uData.boutiqueId);
+          }
+          if (Array.isArray(uData?.storeIds)) {
+            uData.storeIds.forEach((id: unknown) => {
+              if (typeof id === 'string' && id) candidateIds.add(id);
+            });
+          }
+          for (const bId of candidateIds) {
             try {
               const bDocRef = doc(db, 'boutiques', bId);
               const bDoc = await getDoc(bDocRef);
@@ -155,15 +249,22 @@ export const findBoutiquesByEmailOrId = async (
       }
     }
 
-    // Tier 4: Query users collection by email to find linked boutiqueId
-    if (results.length === 0 && cleanEmail) {
+    // Tier 4: Query users collection by email to find linked boutiqueId / storeIds
+    if (cleanEmail) {
       try {
         const uCol = collection(db, 'users');
         const qUsers = query(uCol, where('email', '==', cleanEmail));
         const snapUsers = await getDocs(qUsers);
         for (const uDoc of snapUsers.docs) {
-          const bId = uDoc.data()?.boutiqueId;
-          if (bId) {
+          const uData = uDoc.data();
+          const candidateIds = new Set<string>();
+          if (uData?.boutiqueId) candidateIds.add(uData.boutiqueId);
+          if (Array.isArray(uData?.storeIds)) {
+            uData.storeIds.forEach((id: unknown) => {
+              if (typeof id === 'string' && id) candidateIds.add(id);
+            });
+          }
+          for (const bId of candidateIds) {
             try {
               const bDoc = await getDoc(doc(db, 'boutiques', bId));
               if (bDoc.exists()) {
@@ -177,46 +278,46 @@ export const findBoutiquesByEmailOrId = async (
       }
     }
 
-    // Tier 5: Query store_members collection by email or userId
-    if (results.length === 0 && (cleanEmail || targetUid)) {
+    // Tier 5: Always query store_members collection so multi-boutique members find all assigned stores
+    if (cleanEmail || targetUid) {
       try {
         const mCol = collection(db, 'store_members');
-        const qMembers = cleanEmail 
-          ? query(mCol, where('email', '==', cleanEmail))
-          : query(mCol, where('userId', '==', targetUid));
-        const snapMembers = await getDocs(qMembers);
-        for (const mDoc of snapMembers.docs) {
-          const storeId = mDoc.data()?.storeId;
-          if (storeId) {
-            try {
-              const bDoc = await getDoc(doc(db, 'boutiques', storeId));
-              if (bDoc.exists()) {
-                addUnique({ ...(bDoc.data() as BoutiqueTenant), id: bDoc.id });
-              }
-            } catch {}
-          }
+        const memberStoreIds = new Set<string>();
+        if (targetUid) {
+          const snapByUid = await getDocs(query(mCol, where('userId', '==', targetUid)));
+          snapByUid.forEach((mDoc) => {
+            const storeId = mDoc.data()?.storeId;
+            if (storeId) memberStoreIds.add(storeId);
+          });
+        }
+        if (cleanEmail) {
+          const snapByEmail = await getDocs(query(mCol, where('email', '==', cleanEmail)));
+          snapByEmail.forEach((mDoc) => {
+            const storeId = mDoc.data()?.storeId;
+            if (storeId) memberStoreIds.add(storeId);
+          });
+        }
+        for (const storeId of memberStoreIds) {
+          try {
+            const bDoc = await getDoc(doc(db, 'boutiques', storeId));
+            if (bDoc.exists()) {
+              addUnique({ ...(bDoc.data() as BoutiqueTenant), id: bDoc.id });
+            }
+          } catch {}
         }
       } catch (mErr) {
         console.warn('[findBoutiquesByEmailOrId] Query store_members notice:', mErr);
       }
     }
 
-    // Tier 6: Full collection scan fallback if still empty
-    if (results.length === 0) {
+    // Tier 6: Full collection scan fallback strictly for Sovereign SuperAdmin
+    if (cleanEmail === SUPER_ADMIN_EMAIL && results.length === 0) {
       try {
         const boutiquesCol = collection(db, 'boutiques');
         const snap = await getDocs(boutiquesCol);
         snap.forEach((d) => {
           const data = d.data() as BoutiqueTenant;
-          const bOwnerEmail = (data.ownerEmail || '').trim().toLowerCase();
-          const bOwnerId = data.ownerId;
-          if (
-            (bOwnerEmail && bOwnerEmail === cleanEmail) ||
-            (targetUid && bOwnerId === targetUid) ||
-            (auth.currentUser?.uid && bOwnerId === auth.currentUser.uid)
-          ) {
-            addUnique({ ...data, id: d.id });
-          }
+          addUnique({ ...data, id: d.id });
         });
       } catch (scanErr) {
         console.warn('[findBoutiquesByEmailOrId] Notice Firestore scan:', scanErr);
@@ -424,6 +525,42 @@ export const subscribeToBoutiqueCashClosings = (
 };
 
 /**
+ * Real-time listener for cash register sessions in active boutique
+ */
+export const subscribeToBoutiqueCashSessions = (
+  boutiqueId: string,
+  onUpdate: (sessions: CashRegisterSession[]) => void,
+  onError?: (err: any) => void
+): Unsubscribe => {
+  if (!auth.currentUser || !boutiqueId) {
+    return () => {};
+  }
+  try {
+    const sessionsCol = collection(db, 'cash_sessions');
+    const q = query(sessionsCol, where('storeId', '==', boutiqueId));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list: CashRegisterSession[] = [];
+        snapshot.forEach((d) => {
+          list.push({ ...(d.data() as CashRegisterSession), id: d.id });
+        });
+        list.sort((a, b) => (b.openedAt || '').localeCompare(a.openedAt || ''));
+        onUpdate(list);
+      },
+      (error) => {
+        if (!auth.currentUser) return;
+        console.error('Error in cash sessions listener:', error);
+        if (onError) onError(error);
+      }
+    );
+  } catch (err) {
+    console.error('Failed to subscribe to cash sessions:', err);
+    return () => {};
+  }
+};
+
+/**
  * Real-time listener for audit logs in active boutique
  */
 export const subscribeToBoutiqueAuditLogs = (
@@ -455,6 +592,77 @@ export const subscribeToBoutiqueAuditLogs = (
     );
   } catch (err) {
     console.error('Failed to subscribe to audit logs:', err);
+    return () => {};
+  }
+};
+
+/**
+ * Real-time listener for team members scoped strictly to active boutique
+ */
+export const subscribeToBoutiqueMembers = (
+  boutiqueId: string,
+  onUpdate: (members: StoreMember[]) => void,
+  onError?: (err: any) => void
+): Unsubscribe => {
+  if (!auth.currentUser || !boutiqueId) {
+    return () => {};
+  }
+  try {
+    const membersCol = collection(db, 'store_members');
+    const q = query(membersCol, where('storeId', '==', boutiqueId));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list: StoreMember[] = [];
+        snapshot.forEach((d) => {
+          list.push({ ...(d.data() as StoreMember), id: d.id });
+        });
+        onUpdate(list);
+      },
+      (error) => {
+        if (!auth.currentUser) return;
+        console.warn('Error in boutique members listener:', error);
+        if (onError) onError(error);
+      }
+    );
+  } catch (err) {
+    console.error('Failed to subscribe to boutique members:', err);
+    return () => {};
+  }
+};
+
+/**
+ * Real-time listener for pending/accepted invitations scoped strictly to active boutique
+ */
+export const subscribeToBoutiqueInvitations = (
+  boutiqueId: string,
+  onUpdate: (invitations: StoreInvitation[]) => void,
+  onError?: (err: any) => void
+): Unsubscribe => {
+  if (!auth.currentUser || !boutiqueId) {
+    return () => {};
+  }
+  try {
+    const invCol = collection(db, 'store_invitations');
+    const q = query(invCol, where('storeId', '==', boutiqueId));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list: StoreInvitation[] = [];
+        snapshot.forEach((d) => {
+          list.push({ ...(d.data() as StoreInvitation), id: d.id });
+        });
+        list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        onUpdate(list);
+      },
+      (error) => {
+        if (!auth.currentUser) return;
+        console.warn('Error in boutique invitations listener:', error);
+        if (onError) onError(error);
+      }
+    );
+  } catch (err) {
+    console.error('Failed to subscribe to boutique invitations:', err);
     return () => {};
   }
 };
@@ -533,10 +741,11 @@ export const executeOrderSaleTransaction = async (params: {
   cartItems: OrderItem[];
   boutiqueId: string;
   transactionRecord?: Transaction;
+  transactionRecords?: Transaction[];
   clientRecord?: Client;
 }): Promise<void> => {
   if (!auth.currentUser) return;
-  const { order, cartItems, boutiqueId, transactionRecord, clientRecord } = params;
+  const { order, cartItems, boutiqueId, transactionRecord, transactionRecords, clientRecord } = params;
 
   const effectiveBoutiqueId = (boutiqueId || order.boutiqueId || '').trim();
 
@@ -599,15 +808,26 @@ export const executeOrderSaleTransaction = async (params: {
     }
   }
 
-  // 4. Enregistrement de la transaction financière
-  if (transactionRecord) {
+  // 4. Enregistrement atomique des transactions financières (simple ou paiement mixte)
+  const recordsToWrite =
+    transactionRecords && transactionRecords.length > 0
+      ? transactionRecords
+      : transactionRecord
+      ? [transactionRecord]
+      : [];
+
+  if (recordsToWrite.length > 0) {
     try {
-      const trxRef = doc(db, 'transactions', transactionRecord.id);
-      const cleanTrxData: Record<string, any> = {
-        ...transactionRecord,
-        ...(effectiveBoutiqueId ? { boutiqueId: effectiveBoutiqueId } : {}),
-      };
-      await setDoc(trxRef, sanitizeForFirestore(cleanTrxData));
+      const batch = writeBatch(db);
+      for (const trx of recordsToWrite) {
+        const trxRef = doc(db, 'transactions', trx.id);
+        const cleanTrxData: Record<string, any> = {
+          ...trx,
+          ...(effectiveBoutiqueId ? { boutiqueId: effectiveBoutiqueId } : {}),
+        };
+        batch.set(trxRef, sanitizeForFirestore(cleanTrxData));
+      }
+      await batch.commit();
     } catch (trxErr) {
       console.warn('⚡ [Sale Execution] Note enregistrement transaction financière:', trxErr);
     }
@@ -615,18 +835,38 @@ export const executeOrderSaleTransaction = async (params: {
 };
 
 /**
- * Mark order as delivered and paid in Firestore with transaction record
+ * Mark order as delivered and paid in Firestore with atomic transaction leg(s)
  */
 export const settleOrderInFirestore = async (params: {
   orderId: string;
   deliveredAt: string;
   driverName?: string;
-  paymentMethod: PaymentMethod;
-  transactionRecord: Transaction;
+  paymentMethod: OrderPaymentMethod;
+  payments?: PaymentSplit[];
+  cashSessionId?: string;
+  transactionRecord?: Transaction;
+  transactionRecords?: Transaction[];
   boutiqueId: string;
 }): Promise<void> => {
   if (!auth.currentUser) return;
-  const { orderId, deliveredAt, driverName, paymentMethod, transactionRecord, boutiqueId } = params;
+  const {
+    orderId,
+    deliveredAt,
+    driverName,
+    paymentMethod,
+    payments,
+    cashSessionId,
+    transactionRecord,
+    transactionRecords,
+    boutiqueId,
+  } = params;
+
+  const recordsToWrite =
+    transactionRecords && transactionRecords.length > 0
+      ? transactionRecords
+      : transactionRecord
+      ? [transactionRecord]
+      : [];
 
   try {
     const batch = writeBatch(db);
@@ -638,13 +878,17 @@ export const settleOrderInFirestore = async (params: {
         status: 'livre_paye',
         paymentStatus: 'solde',
         paymentMethod,
+        ...(payments && payments.length > 0 ? { payments } : {}),
+        ...(cashSessionId ? { cashSessionId } : {}),
         deliveredAt: deliveredAt || new Date().toISOString(),
         ...(driverName ? { deliveryDriverName: driverName } : {}),
       })
     );
 
-    const trxRef = doc(db, 'transactions', transactionRecord.id);
-    batch.set(trxRef, sanitizeForFirestore({ ...transactionRecord, boutiqueId }));
+    for (const trx of recordsToWrite) {
+      const trxRef = doc(db, 'transactions', trx.id);
+      batch.set(trxRef, sanitizeForFirestore({ ...trx, boutiqueId }));
+    }
 
     await batch.commit();
   } catch (error) {
@@ -718,6 +962,42 @@ export const saveCashClosingToFirestore = async (closing: CashRegisterClosing): 
 };
 
 /**
+ * Save / Open a Cash Register Session in Firestore
+ */
+export const saveCashSessionToFirestore = async (session: CashRegisterSession): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    const docRef = doc(db, 'cash_sessions', session.id);
+    await setDoc(docRef, sanitizeForFirestore(session), { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `cash_sessions/${session.id}`);
+  }
+};
+
+/**
+ * Atomically close an active Cash Register Session and write its Ticket Z closing document
+ */
+export const closeCashSessionWithTicketZ = async (
+  sessionId: string,
+  closing: CashRegisterClosing,
+  closedSessionUpdates: Partial<CashRegisterSession>
+): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    const batch = writeBatch(db);
+    const closingRef = doc(db, 'cash_closings', closing.id);
+    batch.set(closingRef, sanitizeForFirestore(closing));
+
+    const sessionRef = doc(db, 'cash_sessions', sessionId);
+    batch.set(sessionRef, sanitizeForFirestore(closedSessionUpdates), { merge: true });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `cash_sessions/${sessionId}`);
+  }
+};
+
+/**
  * Save Audit Log to Firestore
  */
 export const saveAuditLogToFirestore = async (log: AuditLog): Promise<void> => {
@@ -727,6 +1007,91 @@ export const saveAuditLogToFirestore = async (log: AuditLog): Promise<void> => {
     await setDoc(docRef, sanitizeForFirestore(log), { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `audit_logs/${log.id}`);
+  }
+};
+
+/**
+ * Save or update a StoreMember in Firestore (top-level store_members + /boutiques/{storeId}/members/{userId})
+ */
+export const saveStoreMemberToFirestore = async (member: StoreMember): Promise<void> => {
+  if (!auth.currentUser || !member.storeId) return;
+  try {
+    const docRef = doc(db, 'store_members', member.id);
+    await setDoc(docRef, sanitizeForFirestore(member), { merge: true });
+    if (member.userId) {
+      const subDocRef = doc(db, 'boutiques', member.storeId, 'members', member.userId);
+      await setDoc(subDocRef, sanitizeForFirestore(member), { merge: true });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `store_members/${member.id}`);
+  }
+};
+
+/**
+ * Remove a StoreMember from Firestore (top-level + /boutiques/{storeId}/members/{userId})
+ */
+export const deleteStoreMemberFromFirestore = async (member: StoreMember): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    await deleteDoc(doc(db, 'store_members', member.id));
+    if (member.storeId && member.userId) {
+      await deleteDoc(doc(db, 'boutiques', member.storeId, 'members', member.userId)).catch(() => {});
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `store_members/${member.id}`);
+  }
+};
+
+/**
+ * Save a StoreInvitation in Firestore
+ */
+export const saveInvitationToFirestore = async (invitation: StoreInvitation): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    const docRef = doc(db, 'store_invitations', invitation.id);
+    await setDoc(docRef, sanitizeForFirestore(invitation), { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `store_invitations/${invitation.id}`);
+  }
+};
+
+/**
+ * Delete a StoreInvitation from Firestore
+ */
+export const deleteInvitationFromFirestore = async (invitationId: string): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    await deleteDoc(doc(db, 'store_invitations', invitationId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `store_invitations/${invitationId}`);
+  }
+};
+
+/**
+ * Find pending invitation by token for current user
+ */
+export const findInvitationByTokenFromFirestore = async (
+  token: string,
+  userEmail?: string | null
+): Promise<StoreInvitation | null> => {
+  if (!auth.currentUser) return null;
+  try {
+    const invCol = collection(db, 'store_invitations');
+    const cleanEmail = (userEmail || auth.currentUser.email || '').trim().toLowerCase();
+    const q = cleanEmail
+      ? query(invCol, where('email', '==', cleanEmail))
+      : query(invCol, where('token', '==', token.trim()));
+    const snap = await getDocs(q);
+    for (const d of snap.docs) {
+      const inv = { ...(d.data() as StoreInvitation), id: d.id };
+      if (inv.token === token.trim() && inv.status === 'pending') {
+        return inv;
+      }
+    }
+    return null;
+  } catch (error) {
+    console.warn('[Firestore] Lookup invitation by token notice:', error);
+    return null;
   }
 };
 
@@ -807,11 +1172,32 @@ export const deleteBoutiqueFromFirestore = async (boutiqueId: string, ownerEmail
     }
 
     // Clean orphaned collections in Firestore for this boutique
-    const collectionsToClean = ['clothes', 'orders', 'clients', 'transactions', 'cash_closings', 'audit_logs'];
+    const collectionsToClean = [
+      'clothes',
+      'orders',
+      'clients',
+      'transactions',
+      'cash_closings',
+      'cash_sessions',
+      'audit_logs',
+    ];
     for (const colName of collectionsToClean) {
       try {
         const colRef = collection(db, colName);
-        const q = query(colRef, where('boutiqueId', '==', boutiqueId));
+        const fieldName =
+          colName === 'cash_closings' || colName === 'cash_sessions' ? 'storeId' : 'boutiqueId';
+        const q = query(colRef, where(fieldName, '==', boutiqueId));
+        const snaps = await getDocs(q);
+        for (const d of snaps.docs) {
+          await deleteDoc(d.ref);
+        }
+      } catch {}
+    }
+
+    for (const colName of ['store_members', 'store_invitations']) {
+      try {
+        const colRef = collection(db, colName);
+        const q = query(colRef, where('storeId', '==', boutiqueId));
         const snaps = await getDocs(q);
         for (const d of snaps.docs) {
           await deleteDoc(d.ref);
@@ -852,22 +1238,41 @@ export const verifyFirestoreSyncConnection = async (): Promise<{
     let ordersCount = 0;
 
     if (auth.currentUser) {
-      try {
-        const btqSnap = await getDocs(collection(db, 'boutiques'));
-        boutiquesCount = btqSnap.size;
-      } catch {}
-      try {
-        const usersSnap = await getDocs(collection(db, 'users'));
-        usersCount = usersSnap.size;
-      } catch {}
-      try {
-        const clothesSnap = await getDocs(collection(db, 'clothes'));
-        clothesCount = clothesSnap.size;
-      } catch {}
-      try {
-        const ordersSnap = await getDocs(collection(db, 'orders'));
-        ordersCount = ordersSnap.size;
-      } catch {}
+      const isSuper = (auth.currentUser.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+      if (isSuper) {
+        try {
+          const btqSnap = await getDocs(collection(db, 'boutiques'));
+          boutiquesCount = btqSnap.size;
+        } catch {}
+        try {
+          const usersSnap = await getDocs(collection(db, 'users'));
+          usersCount = usersSnap.size;
+        } catch {}
+        try {
+          const clothesSnap = await getDocs(collection(db, 'clothes'));
+          clothesCount = clothesSnap.size;
+        } catch {}
+        try {
+          const ordersSnap = await getDocs(collection(db, 'orders'));
+          ordersCount = ordersSnap.size;
+        } catch {}
+      } else {
+        try {
+          const myBtqs = await findBoutiquesByEmailOrId(auth.currentUser.email || '', auth.currentUser.uid);
+          boutiquesCount = myBtqs.length;
+          usersCount = 1;
+          for (const b of myBtqs) {
+            try {
+              const cSnap = await getDocs(query(collection(db, 'clothes'), where('boutiqueId', '==', b.id)));
+              clothesCount += cSnap.size;
+            } catch {}
+            try {
+              const oSnap = await getDocs(query(collection(db, 'orders'), where('boutiqueId', '==', b.id)));
+              ordersCount += oSnap.size;
+            } catch {}
+          }
+        } catch {}
+      }
     }
 
     return {

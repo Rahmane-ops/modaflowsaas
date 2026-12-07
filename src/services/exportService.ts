@@ -59,9 +59,24 @@ export const exportSalesOrdersToCSV = (
       .join(' | ');
 
     const receptionMode = o.isDelivery ? 'Livraison à domicile' : 'Retrait boutique';
-    const paymentLabel = 
-      o.paymentMethod === 'wave' ? 'Wave Mobile Money' :
-      o.paymentMethod === 'orange_money' ? 'Orange Money' : 'Espèces (Caisse)';
+    const paymentLabel =
+      o.paymentMethod === 'mixte' || (o.payments && o.payments.length > 1)
+        ? `Mixte (${(o.payments || [])
+            .map((p) => {
+              const name =
+                p.method === 'wave'
+                  ? 'Wave'
+                  : p.method === 'orange_money'
+                  ? 'Orange Money'
+                  : 'Espèces';
+              return `${name}: ${p.amount.toLocaleString('fr-FR')} F`;
+            })
+            .join(' + ')})`
+        : o.paymentMethod === 'wave'
+        ? 'Wave Mobile Money'
+        : o.paymentMethod === 'orange_money'
+        ? 'Orange Money'
+        : 'Espèces (Caisse)';
     const statusLabel = 
       o.status === 'livre_paye' ? 'Livré & Soldé' :
       o.status === 'en_cours' ? 'En cours' : 'Annulé';

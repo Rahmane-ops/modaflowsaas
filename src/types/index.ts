@@ -129,6 +129,7 @@ export interface StoreMember {
   customPermissions?: PermissionKey[];
   status: 'active' | 'suspended';
   joinedAt: string;
+  invitationId?: string;
 }
 
 export interface StoreInvitation {
@@ -173,6 +174,15 @@ export interface ClothingItem {
 }
 
 export type PaymentMethod = 'wave' | 'orange_money' | 'cash';
+
+export type OrderPaymentMethod = PaymentMethod | 'mixte';
+
+export interface PaymentSplit {
+  method: PaymentMethod;
+  amount: number;
+}
+
+export type CashCountingMode = 'direct' | 'denominations';
 
 export type OrderStatus = 'en_cours' | 'livre_paye' | 'annule';
 
@@ -222,7 +232,8 @@ export interface Order {
   subtotalAmount?: number; // Total brut avant remise
   discount?: OrderDiscount; // Remise appliquée le cas échéant
   totalAmount: number;
-  paymentMethod: PaymentMethod;
+  paymentMethod: OrderPaymentMethod;
+  payments?: PaymentSplit[];
   paymentStatus: 'en_attente' | 'solde';
   status: OrderStatus;
   createdAt: string;
@@ -232,6 +243,7 @@ export interface Order {
   notes?: string;
   returnsHistory?: OrderReturn[];
   isModified?: boolean;
+  cashSessionId?: string;
   boutiqueId?: string;
 }
 
@@ -244,23 +256,72 @@ export interface CashCountBreakdown {
   coinsTotal: number; // Total pièces de monnaie en FCFA
 }
 
+export interface CashRegisterSession {
+  id: string;
+  storeId: string;
+  sessionNumber: string; // ex: CS-2026-001
+  date: string; // YYYY-MM-DD
+  status: 'open' | 'closed';
+  openedAt: string; // YYYY-MM-DD HH:mm
+  openedByUserId: string;
+  openedByUserName: string;
+  openedByUserRole: UserRole;
+  openingCashFund: number;
+  openingInputMode: CashCountingMode;
+  openingCountBreakdown?: CashCountBreakdown;
+  openingNotes?: string;
+  closedAt?: string;
+  closedByUserId?: string;
+  closedByUserName?: string;
+  closingId?: string;
+}
+
+export interface ActiveCashSessionSummary {
+  openingCashFund: number;
+  cashSales: number;
+  cashExpenses: number;
+  cashRefunds: number;
+  expectedCash: number;
+  waveSales: number;
+  waveExpenses: number;
+  waveRefunds: number;
+  waveNet: number;
+  orangeMoneySales: number;
+  orangeMoneyExpenses: number;
+  orangeMoneyRefunds: number;
+  orangeMoneyNet: number;
+  totalSales: number;
+  ordersCount: number;
+  transactionsCount: number;
+}
+
 export interface CashRegisterClosing {
   id: string;
   storeId: string;
+  sessionId?: string;
+  sessionNumber?: string;
   closingNumber: string; // ex: Z-2026-001
   date: string; // YYYY-MM-DD
+  openedAt?: string;
+  openedByUserName?: string;
   closedAt: string; // YYYY-MM-DD HH:mm
   closedByUserId: string;
   closedByUserName: string;
   closedByUserRole: UserRole;
 
-  // Fond de caisse initial le matin
+  // Fond de caisse initial à l'ouverture
   openingCashFund?: number;
+  countingMode?: CashCountingMode;
 
-  // Montants théoriques enregistrés par le système le jour J
+  // Montants théoriques enregistrés par le système sur la session
   theoreticalCash: number;
+  theoreticalCashExpenses?: number;
+  theoreticalCashRefunds?: number;
+  expectedCashTotal?: number;
   theoreticalWave: number;
+  waveExpenses?: number;
   theoreticalOrangeMoney: number;
+  orangeMoneyExpenses?: number;
   theoreticalTotalRevenue: number;
   ordersCount: number;
 
@@ -272,7 +333,7 @@ export interface CashRegisterClosing {
   waveConfirmed: boolean;
   orangeMoneyConfirmed: boolean;
 
-  // Écart de caisse (Physique - Théorique)
+  // Écart de caisse (Physique - Attendu)
   cashDifference: number; // 0 = équilibré, >0 = excédent, <0 = manquant
   status: 'equilibre' | 'excedent' | 'manquant';
 
@@ -309,6 +370,8 @@ export interface Transaction {
   itemsSummary: string;
   type?: 'vente' | 'remboursement' | 'ajustement' | 'depense';
   expenseCategory?: string; // 'loyer' | 'electricite' | 'salaires' | 'emballages' | 'transport' | 'fournitures' | 'autre'
+  cashSessionId?: string;
+  isSplitPart?: boolean;
   boutiqueId?: string;
 }
 

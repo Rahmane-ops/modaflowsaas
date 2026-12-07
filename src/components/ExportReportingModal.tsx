@@ -98,7 +98,12 @@ export const ExportReportingModal: React.FC<ExportReportingModalProps> = ({
     return orders.filter((o) => {
       const orderDate = o.createdAt.substring(0, 10);
       if (orderDate < computedPeriod.start || orderDate > computedPeriod.end) return false;
-      if (paymentFilter !== 'all' && o.paymentMethod !== paymentFilter) return false;
+      if (paymentFilter !== 'all') {
+        const matchesMethod =
+          o.paymentMethod === paymentFilter ||
+          Boolean(o.payments && o.payments.some((p) => p.method === paymentFilter && p.amount > 0));
+        if (!matchesMethod) return false;
+      }
       if (statusFilter !== 'all' && o.status !== statusFilter) return false;
       return true;
     });

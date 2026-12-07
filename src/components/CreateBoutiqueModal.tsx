@@ -102,7 +102,7 @@ export const CreateBoutiqueModal: React.FC<CreateBoutiqueModalProps> = ({
     try {
       if (isLoggedIn) {
         // User already has an account -> register new boutique for this owner
-        registerBoutique({
+        await registerBoutique({
           name: boutiqueName.trim(),
           city: city.trim() || 'Dakar',
           country: country.trim() || 'Sénégal',

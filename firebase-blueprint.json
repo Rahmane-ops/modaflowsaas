@@ -17,7 +17,9 @@
         "daysRemaining": { "type": "number" },
         "autoRenew": { "type": "boolean" },
         "createdAt": { "type": "string", "maxLength": 50 },
-        "ownerId": { "type": "string", "maxLength": 128 }
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "ownerEmail": { "type": "string", "maxLength": 150 }
       },
       "required": ["id", "name", "planId", "subscriptionStatus"]
     },
@@ -58,7 +60,9 @@
         "deliveryDriverName": { "type": "string", "maxLength": 120 },
         "items": { "type": "array" },
         "totalAmount": { "type": "number" },
-        "paymentMethod": { "type": "string", "enum": ["wave", "orange_money", "cash"] },
+        "paymentMethod": { "type": "string", "enum": ["wave", "orange_money", "cash", "mixte"] },
+        "payments": { "type": "array", "description": "Split payment legs (method and amount) for multi-method settlements" },
+        "cashSessionId": { "type": "string", "maxLength": 128 },
         "paymentStatus": { "type": "string", "enum": ["en_attente", "solde"] },
         "status": { "type": "string", "enum": ["en_cours", "livre_paye", "annule"] },
         "createdAt": { "type": "string", "maxLength": 50 },
@@ -111,6 +115,8 @@
         "itemsSummary": { "type": "string", "maxLength": 500 },
         "type": { "type": "string", "enum": ["vente", "remboursement", "ajustement", "depense"] },
         "expenseCategory": { "type": "string", "maxLength": 100 },
+        "cashSessionId": { "type": "string", "maxLength": 128 },
+        "isSplitPart": { "type": "boolean" },
         "boutiqueId": { "type": "string", "maxLength": 128 }
       },
       "required": ["id", "amount", "paymentMethod", "timestamp"]
@@ -142,9 +148,115 @@
         "status": { "type": "string", "enum": ["active", "suspended"] },
         "customPermissions": { "type": "array" },
         "boutiqueId": { "type": "string", "maxLength": 128 },
+        "storeIds": { "type": "array", "description": "List of boutique IDs accessible by this user account" },
         "createdAt": { "type": "string", "maxLength": 50 }
       },
       "required": ["id", "email", "role"]
+    },
+    "StoreMember": {
+      "title": "StoreMember",
+      "description": "Team member assignment and RBAC permissions scoped to a specific boutique",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 50 },
+        "role": { "type": "string", "enum": ["owner", "admin", "manager", "cashier", "seller", "stock_manager", "delivery", "accountant"] },
+        "title": { "type": "string", "maxLength": 120 },
+        "avatar": { "type": "string", "maxLength": 200 },
+        "customPermissions": { "type": "array" },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "joinedAt": { "type": "string", "maxLength": 50 },
+        "invitationId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "storeId", "userId", "email", "role", "status"]
+    },
+    "StoreInvitation": {
+      "title": "StoreInvitation",
+      "description": "Boutique-scoped team invitation token and permissions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "storeName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 150 },
+        "name": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "manager", "cashier", "seller", "stock_manager", "delivery", "accountant"] },
+        "permissions": { "type": "array" },
+        "token": { "type": "string", "maxLength": 128 },
+        "expiresAt": { "type": "string", "maxLength": 50 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "expired"] },
+        "invitedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "storeId", "email", "role", "token", "status"]
+    },
+    "CashRegisterSession": {
+      "title": "CashRegisterSession",
+      "description": "Opening and closing cash register session lifecycle per boutique",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "sessionNumber": { "type": "string", "maxLength": 64 },
+        "date": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "openedAt": { "type": "string", "maxLength": 50 },
+        "openedByUserId": { "type": "string", "maxLength": 128 },
+        "openedByUserName": { "type": "string", "maxLength": 120 },
+        "openedByUserRole": { "type": "string", "maxLength": 50 },
+        "openingCashFund": { "type": "number" },
+        "openingInputMode": { "type": "string", "enum": ["direct", "denominations"] },
+        "openingCountBreakdown": { "type": "object" },
+        "openingNotes": { "type": "string", "maxLength": 500 },
+        "closedAt": { "type": "string", "maxLength": 50 },
+        "closedByUserId": { "type": "string", "maxLength": 128 },
+        "closedByUserName": { "type": "string", "maxLength": 120 },
+        "closingId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "storeId", "sessionNumber", "date", "status", "openedAt", "openingCashFund"]
+    },
+    "CashRegisterClosing": {
+      "title": "CashRegisterClosing",
+      "description": "Daily Z-report cash register closing record per boutique",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "sessionNumber": { "type": "string", "maxLength": 64 },
+        "closingNumber": { "type": "string", "maxLength": 64 },
+        "date": { "type": "string", "maxLength": 20 },
+        "openedAt": { "type": "string", "maxLength": 50 },
+        "openedByUserName": { "type": "string", "maxLength": 120 },
+        "closedAt": { "type": "string", "maxLength": 50 },
+        "closedByUserId": { "type": "string", "maxLength": 128 },
+        "closedByUserName": { "type": "string", "maxLength": 120 },
+        "closedByUserRole": { "type": "string", "maxLength": 50 },
+        "openingCashFund": { "type": "number" },
+        "countingMode": { "type": "string", "enum": ["direct", "denominations"] },
+        "cashCountBreakdown": { "type": "object" },
+        "theoreticalCash": { "type": "number" },
+        "theoreticalCashExpenses": { "type": "number" },
+        "theoreticalCashRefunds": { "type": "number" },
+        "expectedCashTotal": { "type": "number" },
+        "theoreticalWave": { "type": "number" },
+        "theoreticalOrangeMoney": { "type": "number" },
+        "waveExpenses": { "type": "number" },
+        "orangeMoneyExpenses": { "type": "number" },
+        "theoreticalTotalRevenue": { "type": "number" },
+        "ordersCount": { "type": "number" },
+        "actualCashTotal": { "type": "number" },
+        "cashDifference": { "type": "number" },
+        "waveConfirmed": { "type": "boolean" },
+        "orangeMoneyConfirmed": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["equilibre", "excedent", "manquant"] }
+      },
+      "required": ["id", "storeId", "closingNumber", "date", "closedAt"]
     },
     "PlatformSettings": {
       "title": "PlatformSettings",
@@ -292,6 +404,26 @@
     "/support_tickets/{ticketId}": {
       "schema": { "$ref": "#/entities/SupportTicket" },
       "description": "Customer support and incident requests"
+    },
+    "/boutiques/{boutiqueId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/StoreMember" },
+      "description": "Per-boutique membership lookup documents keyed by user UID"
+    },
+    "/store_members/{memberId}": {
+      "schema": { "$ref": "#/entities/StoreMember" },
+      "description": "Top-level boutique team member assignments and RBAC roles"
+    },
+    "/store_invitations/{invitationId}": {
+      "schema": { "$ref": "#/entities/StoreInvitation" },
+      "description": "Boutique team invitations"
+    },
+    "/cash_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/CashRegisterSession" },
+      "description": "Boutique cash register opening and closing session records"
+    },
+    "/cash_closings/{closingId}": {
+      "schema": { "$ref": "#/entities/CashRegisterClosing" },
+      "description": "Boutique cash register Z-closing records"
     },
     "/platform_audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/PlatformAuditLog" },

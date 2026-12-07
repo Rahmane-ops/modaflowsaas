@@ -57,12 +57,18 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
   const [editingMemberId, setEditingMemberId] = useState<string | null>(null);
   const [editRole, setEditRole] = useState<UserRole>('cashier');
   const [editPerms, setEditPerms] = useState<PermissionKey[]>([]);
+  const [confirmRemoveMemberId, setConfirmRemoveMemberId] = useState<string | null>(null);
+  const [teamFeedback, setTeamFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   if (!isOpen) return null;
 
   const canManage = hasPermission('manage_employees');
   const canEditRoles = hasPermission('edit_employee_roles');
   const canSuspend = hasPermission('suspend_member');
+
+  const boutiqueMembers = storeMembers.filter((m) => m.storeId === currentBoutique.id);
+  const boutiqueInvitations = invitations.filter((i) => i.storeId === currentBoutique.id);
+  const pendingBoutiqueInvitations = boutiqueInvitations.filter((i) => i.status === 'pending');
 
   const handleRoleSelectForInvite = (role: UserRole) => {
     setInviteRole(role);
@@ -81,24 +87,29 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
     setIsSubmitting(true);
     setInviteMsg(null);
 
-    const res = inviteEmployee({
-      email: inviteEmail,
-      name: inviteName,
-      role: inviteRole,
-      permissions: customPerms,
-    });
+    try {
+      const res = await inviteEmployee({
+        email: inviteEmail,
+        name: inviteName,
+        role: inviteRole,
+        permissions: customPerms,
+      });
 
-    setIsSubmitting(false);
-    if (res && res.id) {
-      setInviteMsg({ type: 'success', text: `Invitation envoyée avec succès à ${res.name} !` });
-      setInviteEmail('');
-      setInviteName('');
-      setTimeout(() => {
-        setActiveTab('invitations');
-        setInviteMsg(null);
-      }, 1500);
-    } else {
-      setInviteMsg({ type: 'error', text: "Erreur lors de la création de l'invitation" });
+      if (res && res.id) {
+        setInviteMsg({ type: 'success', text: `Invitation envoyée avec succès à ${res.name} pour ${currentBoutique.name} !` });
+        setInviteEmail('');
+        setInviteName('');
+        setTimeout(() => {
+          setActiveTab('invitations');
+          setInviteMsg(null);
+        }, 1200);
+      } else {
+        setInviteMsg({ type: 'error', text: "Erreur lors de la création de l'invitation" });
+      }
+    } catch (err: any) {
+      setInviteMsg({ type: 'error', text: err?.message || "Erreur lors de la création de l'invitation" });
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -115,10 +126,47 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
     setEditPerms(member.customPermissions || ROLE_PERMISSIONS[member.role as UserRole] || []);
   };
 
-  const saveEditMember = () => {
+  const saveEditMember = async () => {
     if (!editingMemberId) return;
-    updateMemberRoleAndPermissions(editingMemberId, editRole, editPerms);
-    setEditingMemberId(null);
+    setTeamFeedback(null);
+    try {
+      await updateMemberRoleAndPermissions(editingMemberId, editRole, editPerms);
+      setEditingMemberId(null);
+      setTeamFeedback({ type: 'success', text: 'Rôle et permissions mis à jour.' });
+    } catch (err: any) {
+      setTeamFeedback({ type: 'error', text: err?.message || 'Impossible de mettre à jour ce membre.' });
+    }
+  };
+
+  const handleToggleMemberStatus = async (memberId: string) => {
+    setTeamFeedback(null);
+    try {
+      await toggleMemberStatus(memberId);
+      setTeamFeedback({ type: 'success', text: 'Statut du membre mis à jour.' });
+    } catch (err: any) {
+      setTeamFeedback({ type: 'error', text: err?.message || 'Impossible de modifier le statut de ce membre.' });
+    }
+  };
+
+  const handleConfirmRemoveMember = async (memberId: string) => {
+    setTeamFeedback(null);
+    try {
+      await removeMember(memberId);
+      setConfirmRemoveMemberId(null);
+      setTeamFeedback({ type: 'success', text: 'Membre retiré de la boutique.' });
+    } catch (err: any) {
+      setTeamFeedback({ type: 'error', text: err?.message || 'Impossible de retirer ce membre.' });
+    }
+  };
+
+  const handleCancelInvitation = async (invitationId: string) => {
+    setTeamFeedback(null);
+    try {
+      await cancelInvitation(invitationId);
+      setTeamFeedback({ type: 'success', text: 'Invitation annulée.' });
+    } catch (err: any) {
+      setTeamFeedback({ type: 'error', text: err?.message || "Impossible d'annuler cette invitation." });
+    }
   };
 
   const toggleEditPerm = (key: PermissionKey) => {
@@ -167,7 +215,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
             }`}
           >
             <Users className="w-4 h-4" />
-            Membres de la boutique ({storeMembers.length})
+            Membres de la boutique ({boutiqueMembers.length})
           </button>
 
           {canManage && (
@@ -193,18 +241,44 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
             }`}
           >
             <Mail className="w-4 h-4" />
-            Invitations en attente ({invitations.filter((i) => i.status === 'pending').length})
+            Invitations en attente ({pendingBoutiqueInvitations.length})
           </button>
         </div>
 
         {/* Tab Body */}
         <div className="p-6 overflow-y-auto flex-1">
+          {teamFeedback && activeTab !== 'invite' && (
+            <div
+              className={`mb-4 p-3 text-xs rounded-xl flex items-center justify-between gap-2 border ${
+                teamFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-rose-50 border-rose-200 text-rose-800'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {teamFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-rose-600 flex-shrink-0" />
+                )}
+                <span>{teamFeedback.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTeamFeedback(null)}
+                className="text-neutral-500 hover:text-neutral-900"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* TAB 1: MEMBERS */}
           {activeTab === 'members' && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <p className="text-xs text-neutral-500">
-                  Chaque membre dispose de permissions strictes pour protéger les données de votre boutique.
+                  Chaque membre dispose de permissions strictes pour protéger les données de {currentBoutique.name}.
                 </p>
                 {canManage && (
                   <button
@@ -217,16 +291,24 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
                 )}
               </div>
 
+              {boutiqueMembers.length === 0 ? (
+                <div className="p-8 text-center bg-neutral-50 border border-dashed border-neutral-300 rounded-2xl">
+                  <Users className="w-8 h-8 text-neutral-400 mx-auto mb-2" />
+                  <p className="text-xs font-semibold text-neutral-700">Aucun membre enregistré pour cette boutique</p>
+                  <p className="text-xs text-neutral-500 mt-1">Invitez un vendeur, gérant ou comptable pour cette boutique uniquement.</p>
+                </div>
+              ) : (
               <div className="divide-y divide-neutral-100 border border-neutral-200 rounded-2xl overflow-hidden bg-white">
-                {storeMembers.map((member) => {
+                {boutiqueMembers.map((member) => {
                   const roleCfg = ROLE_LABELS[member.role] || {
                     badge: member.role,
                     color: 'bg-neutral-100 text-neutral-800',
                   };
                   const isCurrent = member.userId === currentUser.id;
+                  const isConfirmingRemove = confirmRemoveMemberId === member.id;
 
                   return (
-                    <div key={member.id} className="p-4 flex items-center justify-between hover:bg-neutral-50/50 transition-colors">
+                    <div key={member.id} className="p-4 flex flex-wrap items-center justify-between gap-3 hover:bg-neutral-50/50 transition-colors">
                       <div className="flex items-center gap-3">
                         <span className="text-2xl p-2 bg-neutral-100 rounded-xl">
                           {member.avatar || '👤'}
@@ -267,7 +349,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
 
                         {canSuspend && member.role !== 'owner' && !isCurrent && (
                           <button
-                            onClick={() => toggleMemberStatus(member.id)}
+                            onClick={() => handleToggleMemberStatus(member.id)}
                             className={`p-1.5 rounded-lg border text-xs transition-colors ${
                               member.status === 'active'
                                 ? 'text-amber-600 hover:bg-amber-50 border-amber-200'
@@ -280,23 +362,40 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
                         )}
 
                         {canManage && member.role !== 'owner' && !isCurrent && (
-                          <button
-                            onClick={() => {
-                              if (window.confirm(`Confirmer le retrait de ${member.name} de la boutique ?`)) {
-                                removeMember(member.id);
-                              }
-                            }}
-                            className="p-1.5 rounded-lg border border-neutral-200 text-neutral-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
-                            title="Supprimer le membre"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          isConfirmingRemove ? (
+                            <div className="flex items-center gap-1.5 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1">
+                              <span className="text-[11px] text-rose-800 font-medium">Retirer ?</span>
+                              <button
+                                type="button"
+                                onClick={() => handleConfirmRemoveMember(member.id)}
+                                className="px-2 py-0.5 bg-rose-600 text-white rounded text-[11px] font-semibold hover:bg-rose-700"
+                              >
+                                Confirmer
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRemoveMemberId(null)}
+                                className="px-2 py-0.5 bg-white text-neutral-700 border border-neutral-200 rounded text-[11px] hover:bg-neutral-100"
+                              >
+                                Annuler
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              onClick={() => setConfirmRemoveMemberId(member.id)}
+                              className="p-1.5 rounded-lg border border-neutral-200 text-neutral-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                              title="Supprimer le membre"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )
                         )}
                       </div>
                     </div>
                   );
                 })}
               </div>
+              )}
             </div>
           )}
 
@@ -435,10 +534,10 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
           {activeTab === 'invitations' && (
             <div className="space-y-4">
               <p className="text-xs text-neutral-500">
-                Les invitations génèrent un lien sécurisé à usage unique. L'invité peut rejoindre votre boutique directement.
+                Les invitations génèrent un lien sécurisé à usage unique pour rejoindre {currentBoutique.name}.
               </p>
 
-              {invitations.length === 0 ? (
+              {boutiqueInvitations.length === 0 ? (
                 <div className="p-8 text-center bg-neutral-50 border border-dashed border-neutral-300 rounded-2xl">
                   <Mail className="w-8 h-8 text-neutral-400 mx-auto mb-2" />
                   <p className="text-xs font-semibold text-neutral-700">Aucune invitation en attente</p>
@@ -446,7 +545,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
                 </div>
               ) : (
                 <div className="divide-y divide-neutral-100 border border-neutral-200 rounded-2xl overflow-hidden bg-white">
-                  {invitations.map((inv) => (
+                  {boutiqueInvitations.map((inv) => (
                     <div key={inv.id} className="p-4 flex items-center justify-between hover:bg-neutral-50/50">
                       <div>
                         <div className="flex items-center gap-2">
@@ -455,8 +554,12 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
                           <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
                             {ROLE_LABELS[inv.role]?.label}
                           </span>
-                          <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                            En attente
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                            inv.status === 'accepted'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}>
+                            {inv.status === 'accepted' ? 'Acceptée' : 'En attente'}
                           </span>
                         </div>
                         <p className="text-[11px] text-neutral-500 mt-1">
@@ -465,25 +568,27 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
                       </div>
 
                       <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => handleCopyLink(inv.token)}
-                          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 hover:bg-neutral-100 text-neutral-700 flex items-center gap-1.5 transition-colors"
-                        >
-                          {copiedToken === inv.token ? (
-                            <>
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                              <span className="text-emerald-700 font-semibold">Lien copié</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5 text-neutral-500" />
-                              <span>Copier lien d'invitation</span>
-                            </>
-                          )}
-                        </button>
+                        {inv.status === 'pending' && (
+                          <button
+                            onClick={() => handleCopyLink(inv.token)}
+                            className="px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 hover:bg-neutral-100 text-neutral-700 flex items-center gap-1.5 transition-colors"
+                          >
+                            {copiedToken === inv.token ? (
+                              <>
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                <span className="text-emerald-700 font-semibold">Lien copié</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5 text-neutral-500" />
+                                <span>Copier lien d'invitation</span>
+                              </>
+                            )}
+                          </button>
+                        )}
 
                         <button
-                          onClick={() => cancelInvitation(inv.id)}
+                          onClick={() => handleCancelInvitation(inv.id)}
                           className="p-1.5 rounded-lg border border-neutral-200 text-neutral-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
                           title="Annuler l'invitation"
                         >

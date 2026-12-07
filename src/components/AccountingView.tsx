@@ -16,24 +16,48 @@ import {
   Plus,
   TrendingUp,
   TrendingDown,
-  Wallet
+  Wallet,
+  Lock,
+  LockOpen,
+  Eye,
+  AlertTriangle,
+  Layers
 } from 'lucide-react';
-import { Order, PaymentMethod, Transaction } from '../types';
+import { CashRegisterClosing, Order, PaymentMethod, Transaction } from '../types';
 import { useStore } from '../context/StoreContext';
-import { downloadDailySalesReportPDF } from '../services/pdfService';
+import {
+  downloadCashRegisterClosingPDF,
+  downloadDailySalesReportPDF,
+} from '../services/pdfService';
 import { exportAccountingLedgerToCSV } from '../services/exportService';
 import { NewExpenseModal } from './NewExpenseModal';
 
 interface AccountingViewProps {
   onViewInvoiceByNumber: (invoiceNumber: string) => void;
   onOpenExportModal?: (initialTab?: 'monthly' | 'sales' | 'accounting') => void;
+  onOpenCashRegister?: () => void;
+  onCloseCashRegister?: () => void;
+  onViewClosingDetails?: (closing: CashRegisterClosing) => void;
 }
 
 export const AccountingView: React.FC<AccountingViewProps> = ({
   onViewInvoiceByNumber,
   onOpenExportModal,
+  onOpenCashRegister,
+  onCloseCashRegister,
+  onViewClosingDetails,
 }) => {
-  const { financialStats, transactions, orders, currentBoutique, currentUser, hasPermission } = useStore();
+  const {
+    financialStats,
+    transactions,
+    orders,
+    currentBoutique,
+    currentUser,
+    hasPermission,
+    activeCashSession,
+    activeSessionSummary,
+    cashRegisterClosings,
+  } = useStore();
 
   const [paymentFilter, setPaymentFilter] = useState<'all' | PaymentMethod>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | 'vente' | 'depense'>('all');
@@ -219,6 +243,114 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
           </button>
         </div>
       )}
+
+      {/* Cash Register Session Control Panel */}
+      <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                activeCashSession
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  : 'bg-amber-50 border-amber-200 text-amber-700'
+              }`}
+            >
+              {activeCashSession ? (
+                <LockOpen className="w-5 h-5" />
+              ) : (
+                <Lock className="w-5 h-5" />
+              )}
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-bold text-slate-900">
+                  {activeCashSession
+                    ? `Session de caisse ouverte · ${activeCashSession.sessionNumber}`
+                    : 'Caisse actuellement fermée'}
+                </h2>
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border ${
+                    activeCashSession
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}
+                >
+                  {activeCashSession ? 'Ouverte' : 'Fermée'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {activeCashSession ? (
+                  <>
+                    Ouverte le <span className="font-mono tabular-nums">{activeCashSession.openedAt}</span> · Par{' '}
+                    <span className="font-medium text-slate-700">{activeCashSession.openedByUserName}</span> ·{' '}
+                    {activeSessionSummary.ordersCount} vente{activeSessionSummary.ordersCount > 1 ? 's' : ''} encaissée{activeSessionSummary.ordersCount > 1 ? 's' : ''}
+                  </>
+                ) : (
+                  'Les nouvelles ventes et encaissements de livraison sont bloqués tant que la caisse n’est pas ouverte.'
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {activeCashSession ? (
+              onCloseCashRegister && (
+                <button
+                  type="button"
+                  onClick={onCloseCashRegister}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Lock className="w-4 h-4" />
+                  <span>Fermer la caisse (Ticket Z)</span>
+                </button>
+              )
+            ) : (
+              onOpenCashRegister && (
+                <button
+                  type="button"
+                  onClick={onOpenCashRegister}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <LockOpen className="w-4 h-4" />
+                  <span>Ouvrir la caisse</span>
+                </button>
+              )
+            )}
+          </div>
+        </div>
+
+        {activeCashSession && (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-3 border-t border-slate-100 text-xs">
+            <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-3.5 py-2.5">
+              <span className="text-[11px] text-slate-500 block">Fond d'ouverture</span>
+              <span className="font-mono text-sm font-bold tabular-nums text-slate-900 mt-0.5 block">
+                {activeSessionSummary.openingCashFund.toLocaleString('fr-FR')} F
+              </span>
+            </div>
+            <div className="rounded-lg bg-emerald-50/60 border border-emerald-200/80 px-3.5 py-2.5">
+              <span className="text-[11px] text-emerald-800 font-medium block">Cash attendu en caisse</span>
+              <span className="font-mono text-sm font-bold tabular-nums text-emerald-900 mt-0.5 block">
+                {activeSessionSummary.expectedCash.toLocaleString('fr-FR')} F
+              </span>
+              <span className="text-[10px] font-mono tabular-nums text-emerald-700/90">
+                +{activeSessionSummary.cashSales.toLocaleString('fr-FR')} / −{(activeSessionSummary.cashExpenses + activeSessionSummary.cashRefunds).toLocaleString('fr-FR')}
+              </span>
+            </div>
+            <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-3.5 py-2.5">
+              <span className="text-[11px] text-slate-500 block">Wave (session)</span>
+              <span className="font-mono text-sm font-bold tabular-nums text-slate-900 mt-0.5 block">
+                {activeSessionSummary.waveSales.toLocaleString('fr-FR')} F
+              </span>
+            </div>
+            <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-3.5 py-2.5">
+              <span className="text-[11px] text-slate-500 block">Orange Money (session)</span>
+              <span className="font-mono text-sm font-bold tabular-nums text-slate-900 mt-0.5 block">
+                {activeSessionSummary.orangeMoneySales.toLocaleString('fr-FR')} F
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* 4 Financial Balances Cards (Rigorous separation between CA, Dépenses, Bénéfice and Trésorerie) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -463,7 +595,18 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                         )}
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
-                        {getPaymentBadge(t.paymentMethod)}
+                        <div className="flex items-center gap-1.5">
+                          {getPaymentBadge(t.paymentMethod)}
+                          {t.isSplitPart && (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-[10px] font-medium text-indigo-700"
+                              title="Fait partie d'un paiement mixte"
+                            >
+                              <Layers className="w-3 h-3" />
+                              Mixte
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className={`py-3.5 px-4 text-right font-mono font-bold whitespace-nowrap tabular-nums ${isExpense ? 'text-rose-600' : 'text-neutral-900'}`}>
                         {isExpense ? `- ${t.amount.toLocaleString('fr-FR')} F` : `+ ${t.amount.toLocaleString('fr-FR')} F`}
@@ -480,6 +623,147 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                         ) : (
                           <span className="text-[11px] text-neutral-400 font-mono">Reçu Dépense</span>
                         )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Historique des Clôtures de Caisse (Tickets Z) */}
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">
+              Historique des clôtures de caisse (Tickets Z)
+            </h3>
+            <p className="text-xs text-slate-500">
+              Archivage des contrôles d'espèces et justifications d'écarts de la boutique.
+            </p>
+          </div>
+          <span className="text-xs font-mono tabular-nums text-slate-500">
+            {cashRegisterClosings.length} clôture{cashRegisterClosings.length > 1 ? 's' : ''}
+          </span>
+        </div>
+
+        {cashRegisterClosings.length === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-500">
+            Aucune clôture de caisse archivée pour le moment. Fermez votre première session pour générer un Ticket Z.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="bg-slate-50 text-slate-500 uppercase tracking-wider text-[10px] font-bold border-b border-slate-200">
+                  <th className="py-3 px-4">Ticket Z</th>
+                  <th className="py-3 px-4">Date & Clôture</th>
+                  <th className="py-3 px-4">Responsable</th>
+                  <th className="py-3 px-4 text-right">Fond initial</th>
+                  <th className="py-3 px-4 text-right">Cash attendu</th>
+                  <th className="py-3 px-4 text-right">Cash compté</th>
+                  <th className="py-3 px-4 text-right">Écart</th>
+                  <th className="py-3 px-4">Statut</th>
+                  <th className="py-3 px-4 text-center">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {cashRegisterClosings.map((closing) => {
+                  const expected =
+                    closing.expectedCashTotal ??
+                    (closing.openingCashFund || 0) +
+                      closing.theoreticalCash -
+                      (closing.theoreticalCashExpenses || 0) -
+                      (closing.theoreticalCashRefunds || 0);
+                  const isBalanced = closing.status === 'equilibre';
+                  const isSurplus = closing.status === 'excedent';
+                  return (
+                    <tr key={closing.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-3 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">
+                        {closing.closingNumber}
+                        {closing.sessionNumber && (
+                          <span className="block text-[10px] font-normal text-slate-400">
+                            {closing.sessionNumber}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                        {closing.closedAt}
+                      </td>
+                      <td className="py-3 px-4 text-slate-800 whitespace-nowrap font-medium">
+                        {closing.closedByUserName}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                        {(closing.openingCashFund || 0).toLocaleString('fr-FR')} F
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 font-semibold whitespace-nowrap">
+                        {expected.toLocaleString('fr-FR')} F
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 font-semibold whitespace-nowrap">
+                        {closing.actualCashTotal.toLocaleString('fr-FR')} F
+                      </td>
+                      <td
+                        className={`py-3 px-4 text-right font-mono tabular-nums font-bold whitespace-nowrap ${
+                          isBalanced
+                            ? 'text-emerald-700'
+                            : isSurplus
+                            ? 'text-amber-700'
+                            : 'text-rose-700'
+                        }`}
+                      >
+                        {isBalanced
+                          ? '0 F'
+                          : isSurplus
+                          ? `+${closing.cashDifference.toLocaleString('fr-FR')} F`
+                          : `${closing.cashDifference.toLocaleString('fr-FR')} F`}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                            isBalanced
+                              ? 'text-emerald-700'
+                              : isSurplus
+                              ? 'text-amber-700'
+                              : 'text-rose-700'
+                          }`}
+                        >
+                          {isBalanced ? (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                          )}
+                          {isBalanced ? 'Conforme' : isSurplus ? 'Excédent' : 'Manquant'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-center whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          {onViewClosingDetails && (
+                            <button
+                              type="button"
+                              onClick={() => onViewClosingDetails(closing)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+                              title="Consulter le détail du Ticket Z"
+                            >
+                              <Eye className="w-3 h-3" />
+                              Détails
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const fileName = downloadCashRegisterClosingPDF(closing, currentBoutique);
+                              setPdfNotice(`Ticket Z (${fileName}) téléchargé.`);
+                              setTimeout(() => setPdfNotice(null), 4000);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+                            title="Télécharger le Ticket Z en PDF"
+                          >
+                            <FileDown className="w-3 h-3" />
+                            PDF
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

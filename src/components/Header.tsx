@@ -8,7 +8,9 @@ import {
   ShieldCheck, 
   Sparkles,
   Bell,
-  CheckCircle2
+  CheckCircle2,
+  Lock,
+  LockOpen
 } from 'lucide-react';
 import { ActiveTab } from '../types';
 import { PWAInstallButton } from './pwa/PWAInstallButton';
@@ -18,6 +20,8 @@ interface HeaderProps {
   onOpenCart: () => void;
   onOpenAuthModal: () => void;
   onOpenLanding: () => void;
+  onOpenCashRegister: () => void;
+  onCloseCashRegister: () => void;
 }
 
 const TAB_TITLES: Record<ActiveTab, { title: string; subtitle: string }> = {
@@ -59,7 +63,9 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenMobileMenu, 
   onOpenCart, 
   onOpenAuthModal,
-  onOpenLanding
+  onOpenLanding,
+  onOpenCashRegister,
+  onCloseCashRegister,
 }) => {
   const { 
     activeTab, 
@@ -68,7 +74,8 @@ export const Header: React.FC<HeaderProps> = ({
     isLoggedIn,
     currentUser,
     isSuperAdmin,
-    setIsSuperAdminViewOpen
+    setIsSuperAdminViewOpen,
+    activeCashSession,
   } = useStore();
 
   const currentTabInfo = TAB_TITLES[activeTab] || {
@@ -99,10 +106,6 @@ export const Header: React.FC<HeaderProps> = ({
               <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-900">
                 {currentTabInfo.title}
               </h1>
-              <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-semibold border border-emerald-200/60">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                En direct
-              </span>
             </div>
             <p className="text-xs text-slate-600 hidden sm:block">
               {currentBoutique.name} · {currentTabInfo.subtitle}
@@ -149,14 +152,39 @@ export const Header: React.FC<HeaderProps> = ({
           {/* PWA Install Button */}
           <PWAInstallButton variant="header" />
 
+          {/* Cash Register Session Quick Control */}
+          {activeCashSession ? (
+            <button
+              type="button"
+              onClick={onCloseCashRegister}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title={`Session ${activeCashSession.sessionNumber} ouverte à ${activeCashSession.openedAt.substring(11)} — Cliquer pour fermer la caisse`}
+            >
+              <LockOpen className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+              <span className="hidden md:inline">Caisse ouverte</span>
+              <span className="md:hidden">Ouverte</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenCashRegister}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="La caisse est fermée — Cliquer pour ouvrir la caisse du jour"
+            >
+              <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+              <span className="hidden md:inline">Ouvrir caisse</span>
+              <span className="md:hidden">Fermée</span>
+            </button>
+          )}
+
           {/* Primary Action Button: Caisse / Panier (Electric Blue Accent) */}
           <button
             onClick={onOpenCart}
-            className="flex items-center gap-2 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold shadow-xs transition-all active:scale-98 cursor-pointer"
-            title="Ouvrir la caisse et finaliser la vente"
+            className="flex items-center gap-2 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold shadow-xs transition-all active:scale-98 cursor-pointer whitespace-nowrap shrink-0"
+            title="Ouvrir le panier et finaliser la vente"
           >
             <ShoppingBag className="w-4 h-4" />
-            <span className="font-semibold">Caisse</span>
+            <span className="font-semibold">Panier</span>
             {cartItemCount > 0 ? (
               <span className="px-1.5 py-0.2 rounded-full bg-white text-blue-700 text-[11px] font-bold">
                 {cartItemCount}

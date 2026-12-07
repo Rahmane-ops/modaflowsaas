@@ -12,20 +12,30 @@ import {
   MessageCircle,
   FileText,
   Filter,
-  Check
+  Check,
+  Lock,
+  LockOpen,
+  Layers
 } from 'lucide-react';
-import { Order, PaymentMethod } from '../types';
+import { Order, OrderPaymentMethod, PaymentSplit } from '../types';
+import { formatPaymentSplitsSummary, getOrderPaymentSplits } from '../utils/paymentUtils';
+import { SplitPaymentSelector, SplitPaymentValue } from './SplitPaymentSelector';
 
 interface DeliveryViewProps {
   onViewInvoice: (order: Order) => void;
+  onRequestOpenCashRegister?: () => void;
 }
 
-export const DeliveryView: React.FC<DeliveryViewProps> = ({ onViewInvoice }) => {
+export const DeliveryView: React.FC<DeliveryViewProps> = ({
+  onViewInvoice,
+  onRequestOpenCashRegister,
+}) => {
   const { 
     orders, 
     currentUser, 
     deliveryDrivers, 
-    markOrderDeliveredAndPaid 
+    markOrderDeliveredAndPaid,
+    activeCashSession,
   } = useStore();
 
   const [filterDriverId, setFilterDriverId] = useState<string>(
@@ -33,7 +43,15 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({ onViewInvoice }) => 
   );
   const [activeTabSub, setActiveTabSub] = useState<'pending' | 'delivered'>('pending');
   const [confirmingOrder, setConfirmingOrder] = useState<Order | null>(null);
-  const [confirmedPaymentMethod, setConfirmedPaymentMethod] = useState<PaymentMethod>('cash');
+  const [confirmedSplit, setConfirmedSplit] = useState<SplitPaymentValue>({
+    paymentMethod: 'cash',
+    payments: [],
+    isValid: true,
+    totalEntered: 0,
+    remaining: 0,
+  });
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [isConfirming, setIsConfirming] = useState(false);
 
   // Filter deliveries
   const deliveryOrders = orders.filter((o) => {
@@ -46,17 +64,56 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({ onViewInvoice }) => 
   const completedDeliveries = deliveryOrders.filter((o) => o.status === 'livre_paye');
 
   const handleStartConfirm = (order: Order) => {
+    const initialLegs = getOrderPaymentSplits(order);
     setConfirmingOrder(order);
-    setConfirmedPaymentMethod(order.paymentMethod);
+    setConfirmError(null);
+    setConfirmedSplit({
+      paymentMethod: order.paymentMethod,
+      payments: initialLegs,
+      isValid: true,
+      totalEntered: order.totalAmount,
+      remaining: 0,
+    });
   };
 
-  const handleExecuteDeliveryConfirmation = () => {
-    if (!confirmingOrder) return;
-    markOrderDeliveredAndPaid(confirmingOrder.id, confirmedPaymentMethod);
-    setConfirmingOrder(null);
+  const handleExecuteDeliveryConfirmation = async () => {
+    if (!confirmingOrder || isConfirming) return;
+    if (!activeCashSession) {
+      setConfirmError("La caisse est fermée. Ouvrez la caisse avant d'encaisser cette livraison.");
+      return;
+    }
+    if (!confirmedSplit.isValid) {
+      setConfirmError(
+        'La somme des paiements doit correspondre exactement au montant de la commande.'
+      );
+      return;
+    }
+    setConfirmError(null);
+    setIsConfirming(true);
+    try {
+      await markOrderDeliveredAndPaid(
+        confirmingOrder.id,
+        confirmedSplit.paymentMethod,
+        confirmedSplit.payments
+      );
+      setConfirmingOrder(null);
+    } catch (err: any) {
+      setConfirmError(err?.message || "Erreur lors de la validation de l'encaissement.");
+    } finally {
+      setIsConfirming(false);
+    }
   };
 
-  const getPaymentBadge = (method: PaymentMethod) => {
+  const getPaymentBadge = (method: OrderPaymentMethod, payments?: PaymentSplit[]) => {
+    const isMixte = method === 'mixte' || (payments && payments.length > 1);
+    if (isMixte) {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold text-[10px]">
+          <Layers className="w-3 h-3" />
+          Paiement mixte
+        </span>
+      );
+    }
     switch (method) {
       case 'wave':
         return (
@@ -71,6 +128,7 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({ onViewInvoice }) => 
           </span>
         );
       case 'cash':
+      default:
         return (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[10px]">
             Espèces (Cash)
@@ -300,13 +358,20 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({ onViewInvoice }) => 
                         </div>
                       )}
 
-                      <div className="mt-3 pt-2 border-t border-neutral-100 flex items-center justify-between text-xs">
+                      <div className="mt-3 pt-2 border-t border-neutral-100 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="text-neutral-500">
                           Livreur en charge : <strong>{order.deliveryDriverName || 'Non assigné'}</strong>
                         </span>
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-neutral-400 text-[11px]">À régler par :</span>
-                          {getPaymentBadge(order.paymentMethod)}
+                        <div className="flex flex-col items-end gap-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-neutral-400 text-[11px]">À régler par :</span>
+                            {getPaymentBadge(order.paymentMethod, order.payments)}
+                          </div>
+                          {order.payments && order.payments.length > 1 && (
+                            <span className="text-[10px] font-mono tabular-nums text-neutral-500">
+                              {formatPaymentSplitsSummary(order.payments)}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -411,7 +476,14 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({ onViewInvoice }) => 
                         </div>
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
-                        {getPaymentBadge(order.paymentMethod)}
+                        <div className="flex flex-col items-start gap-0.5">
+                          {getPaymentBadge(order.paymentMethod, order.payments)}
+                          {order.payments && order.payments.length > 1 && (
+                            <span className="text-[10px] font-mono tabular-nums text-neutral-500">
+                              {formatPaymentSplitsSummary(order.payments)}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-right font-mono font-bold text-neutral-900 whitespace-nowrap">
                         {order.totalAmount.toLocaleString('fr-FR')} F
@@ -436,93 +508,95 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({ onViewInvoice }) => 
       {/* Confirmation Dialog: Valider la livraison & l'encaissement */}
       {confirmingOrder && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl animate-in zoom-in-95 space-y-4">
-            <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
-              <CheckCircle2 className="w-6 h-6" />
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-lg w-full p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-neutral-900">
+                  Confirmer la livraison & l'encaissement
+                </h3>
+                <p className="text-xs text-neutral-500">
+                  {confirmingOrder.invoiceNumber} · {confirmingOrder.clientName}
+                </p>
+              </div>
             </div>
 
-            <div className="text-center">
-              <h3 className="text-base font-bold text-neutral-900">
-                Confirmer la Livraison & l'Encaissement
-              </h3>
-              <p className="text-xs text-neutral-500 mt-1">
-                Commande <strong>{confirmingOrder.invoiceNumber}</strong> pour{' '}
-                <strong>{confirmingOrder.clientName}</strong>
-              </p>
-            </div>
+            {!activeCashSession && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex items-start gap-2">
+                  <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <span>Caisse fermée : ouvrez la caisse avant d'encaisser cette livraison.</span>
+                </div>
+                {onRequestOpenCashRegister && (
+                  <button
+                    type="button"
+                    onClick={onRequestOpenCashRegister}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <LockOpen className="w-3.5 h-3.5" />
+                    Ouvrir la caisse
+                  </button>
+                )}
+              </div>
+            )}
 
-            <div className="bg-neutral-50 p-3 rounded-2xl border border-neutral-100 space-y-2 text-xs">
-              <div className="flex justify-between">
-                <span className="text-neutral-500">Articles livrés :</span>
-                <span className="font-semibold text-neutral-900 text-right">
+            {confirmError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                <span>{confirmError}</span>
+              </div>
+            )}
+
+            <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-1.5 text-xs">
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Articles livrés</span>
+                <span className="font-semibold text-slate-900 text-right">
                   {confirmingOrder.items.map((i) => `${i.quantity}x ${i.clothingName}`).join(', ')}
                 </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-neutral-500">Montant total :</span>
-                <span className="font-mono font-bold text-neutral-900">
+                <span className="text-slate-500">Montant à encaisser</span>
+                <span className="font-mono font-bold tabular-nums text-slate-900">
                   {confirmingOrder.totalAmount.toLocaleString('fr-FR')} FCFA
                 </span>
               </div>
             </div>
 
-            {/* Confirm Payment Method */}
-            <div>
-              <label className="block text-xs font-semibold text-neutral-700 mb-2">
-                Confirmer le mode de paiement reçu :
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConfirmedPaymentMethod('wave')}
-                  className={`p-2 rounded-xl border text-xs font-bold transition-all ${
-                    confirmedPaymentMethod === 'wave'
-                      ? 'border-[#00A3FF] bg-[#00A3FF]/15 text-[#0070AA]'
-                      : 'border-neutral-200 text-neutral-600 hover:border-neutral-300'
-                  }`}
-                >
-                  Wave
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmedPaymentMethod('orange_money')}
-                  className={`p-2 rounded-xl border text-xs font-bold transition-all ${
-                    confirmedPaymentMethod === 'orange_money'
-                      ? 'border-[#FF6600] bg-[#FF6600]/15 text-[#D15500]'
-                      : 'border-neutral-200 text-neutral-600 hover:border-neutral-300'
-                  }`}
-                >
-                  Orange M.
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmedPaymentMethod('cash')}
-                  className={`p-2 rounded-xl border text-xs font-bold transition-all ${
-                    confirmedPaymentMethod === 'cash'
-                      ? 'border-emerald-600 bg-emerald-100 text-emerald-800'
-                      : 'border-neutral-200 text-neutral-600 hover:border-neutral-300'
-                  }`}
-                >
-                  Espèces
-                </button>
-              </div>
-            </div>
+            {/* Confirm Payment Method (Simple or Mixte) */}
+            <SplitPaymentSelector
+              key={confirmingOrder.id}
+              totalAmount={confirmingOrder.totalAmount}
+              initialMethod={confirmingOrder.paymentMethod}
+              initialPayments={confirmingOrder.payments}
+              onChange={setConfirmedSplit}
+              disabled={!activeCashSession || isConfirming}
+              compact
+              label="Mode de paiement reçu (simple ou mixte)"
+            />
 
             <div className="pt-2 flex items-center gap-3">
               <button
                 type="button"
+                disabled={isConfirming}
                 onClick={() => setConfirmingOrder(null)}
-                className="flex-1 py-3 rounded-xl border border-neutral-200 text-xs font-semibold text-neutral-600 hover:bg-neutral-50 transition-colors"
+                className="flex-1 py-2.5 rounded-xl border border-neutral-200 text-xs font-semibold text-neutral-600 hover:bg-neutral-50 transition-colors cursor-pointer"
               >
                 Annuler
               </button>
               <button
                 type="button"
+                disabled={!activeCashSession || !confirmedSplit.isValid || isConfirming}
                 onClick={handleExecuteDeliveryConfirmation}
-                className="flex-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all shadow-md active:scale-95 flex items-center justify-center gap-2"
+                className={`flex-1 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
+                  !activeCashSession || !confirmedSplit.isValid || isConfirming
+                    ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                    : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
+                }`}
               >
                 <Check className="w-4 h-4" />
-                <span>Marquer Livré & Soldé</span>
+                <span>{isConfirming ? 'Validation...' : 'Marquer livré & soldé'}</span>
               </button>
             </div>
           </div>
