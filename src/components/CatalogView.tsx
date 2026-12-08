@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useStore } from '../context/StoreContext';
 import { 
   Search, 
@@ -12,6 +12,12 @@ import {
   Sparkles
 } from 'lucide-react';
 import { ClothingCategory, ClothingItem } from '../types';
+import {
+  DEFAULT_PRODUCT_IMAGE,
+  formatCategoryLabel,
+  normalizeCategorySlug,
+  resolveProductImage,
+} from '../utils/categoryUtils';
 
 interface CatalogViewProps {
   onOpenNewProduct: () => void;
@@ -19,7 +25,14 @@ interface CatalogViewProps {
 }
 
 export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOpenCart }) => {
-  const { clothes, addToCart, cartItemCount, cartTotal, currentUser, hasPermission } = useStore();
+  const {
+    clothes,
+    availableCategories,
+    addToCart,
+    cartItemCount,
+    cartTotal,
+    hasPermission,
+  } = useStore();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<ClothingCategory>('tous');
@@ -29,21 +42,33 @@ export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOp
   const [selectedItemForSize, setSelectedItemForSize] = useState<ClothingItem | null>(null);
   const [chosenSize, setChosenSize] = useState<string>('');
   const [chosenQty, setChosenQty] = useState<number>(1);
+  const [addModalError, setAddModalError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  const categories: { id: ClothingCategory; label: string }[] = [
-    { id: 'tous', label: 'Tous les articles' },
-    { id: 'robes', label: 'Robes' },
-    { id: 'hauts', label: 'Hauts & Chemisiers' },
-    { id: 'ensembles', label: 'Ensembles' },
-    { id: 'pantalons', label: 'Pantalons' },
-    { id: 'combinaisons', label: 'Combinaisons' },
-  ];
+  const categories = useMemo<{ id: ClothingCategory; label: string }[]>(() => {
+    return [
+      { id: 'tous', label: 'Tous les articles' },
+      ...availableCategories.map((c) => ({ id: c.slug, label: c.label })),
+    ];
+  }, [availableCategories]);
+
+  useEffect(() => {
+    if (
+      selectedCategory !== 'tous' &&
+      !availableCategories.some((c) => c.slug === selectedCategory)
+    ) {
+      setSelectedCategory('tous');
+    }
+  }, [availableCategories, selectedCategory]);
 
   const filteredClothes = useMemo(() => {
     return clothes.filter((item) => {
       // Category filter
-      if (selectedCategory !== 'tous' && item.category !== selectedCategory) {
+      if (
+        selectedCategory !== 'tous' &&
+        item.category !== selectedCategory &&
+        normalizeCategorySlug(item.category) !== selectedCategory
+      ) {
         return false;
       }
       // Price filter
@@ -54,21 +79,28 @@ export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOp
       // Search query
       if (searchQuery.trim()) {
         const query = searchQuery.toLowerCase();
+        const catLabel = formatCategoryLabel(item.category, availableCategories).toLowerCase();
         const matchesName = item.name.toLowerCase().includes(query);
         const matchesSku = item.sku.toLowerCase().includes(query);
-        const matchesDesc = item.description.toLowerCase().includes(query);
-        const matchesCategory = item.category.toLowerCase().includes(query);
+        const matchesDesc = (item.description || '').toLowerCase().includes(query);
+        const matchesCategory = item.category.toLowerCase().includes(query) || catLabel.includes(query);
         return matchesName || matchesSku || matchesDesc || matchesCategory;
       }
       return true;
     });
-  }, [clothes, selectedCategory, priceFilter, searchQuery]);
+  }, [clothes, availableCategories, selectedCategory, priceFilter, searchQuery]);
 
   const handleOpenAddModal = (item: ClothingItem) => {
     if (item.stock <= 0) return;
     setSelectedItemForSize(item);
-    // Find first size that has stock > 0, if sizeStock exists
-    let firstAvailableSize = item.sizes[0] || '38';
+    setAddModalError(null);
+    const hasSizes = Array.isArray(item.sizes) && item.sizes.length > 0;
+    if (!hasSizes) {
+      setChosenSize('Unique');
+      setChosenQty(1);
+      return;
+    }
+    let firstAvailableSize = item.sizes[0];
     if (item.sizeStock) {
       const available = item.sizes.find((s) => (item.sizeStock?.[s] || 0) > 0);
       if (available) firstAvailableSize = available;
@@ -79,17 +111,30 @@ export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOp
 
   const handleConfirmAdd = () => {
     if (!selectedItemForSize) return;
-    const availableInSize = selectedItemForSize.sizeStock?.[chosenSize];
+    setAddModalError(null);
+    const hasSizes = Array.isArray(selectedItemForSize.sizes) && selectedItemForSize.sizes.length > 0;
+    const effectiveSize = hasSizes ? chosenSize : 'Unique';
+    const availableInSize = hasSizes ? selectedItemForSize.sizeStock?.[effectiveSize] : undefined;
+
     if (typeof availableInSize === 'number' && availableInSize <= 0) {
-      alert(`La taille ${chosenSize} est actuellement épuisée.`);
+      setAddModalError(`La taille ${effectiveSize} est actuellement épuisée.`);
       return;
     }
     if (typeof availableInSize === 'number' && chosenQty > availableInSize) {
-      alert(`Stock insuffisant : seulement ${availableInSize} pièce(s) disponible(s) en taille ${chosenSize}.`);
+      setAddModalError(
+        `Stock insuffisant : seulement ${availableInSize} pièce(s) disponible(s) en taille ${effectiveSize}.`
+      );
       return;
     }
-    addToCart(selectedItemForSize, chosenSize, chosenQty);
-    setToastMessage(`✓ ${chosenQty}x ${selectedItemForSize.name} (Taille ${chosenSize}) ajouté à la caisse !`);
+    if (!hasSizes && chosenQty > selectedItemForSize.stock) {
+      setAddModalError(
+        `Stock insuffisant : seulement ${selectedItemForSize.stock} pièce(s) disponible(s).`
+      );
+      return;
+    }
+    addToCart(selectedItemForSize, effectiveSize, chosenQty);
+    const sizeText = effectiveSize === 'Unique' ? 'Taille unique' : `Taille ${effectiveSize}`;
+    setToastMessage(`✓ ${chosenQty}x ${selectedItemForSize.name} (${sizeText}) ajouté au panier.`);
     setSelectedItemForSize(null);
     setTimeout(() => {
       setToastMessage(null);
@@ -257,11 +302,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOp
                   {/* Image container */}
                   <div className="relative aspect-[4/3] bg-neutral-100 overflow-hidden">
                     <img
-                      src={item.imageUrl}
+                      src={resolveProductImage(item.imageUrl)}
                       alt={item.name}
                       referrerPolicy="no-referrer"
                       onError={(e) => {
-                        e.currentTarget.src = '/src/assets/images/fashion_robe_soie_1792167170521.jpg';
+                        e.currentTarget.src = DEFAULT_PRODUCT_IMAGE;
                       }}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                     />
@@ -284,8 +329,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOp
 
                     {/* Category kicker */}
                     <div className="absolute bottom-3 left-3">
-                      <span className="px-2 py-0.5 rounded bg-black/60 backdrop-blur-md text-white text-[10px] uppercase font-medium tracking-wider">
-                        {item.category}
+                      <span className="px-2 py-0.5 rounded bg-black/60 backdrop-blur-md text-white text-[10px] font-medium tracking-wide">
+                        {formatCategoryLabel(item.category, availableCategories)}
                       </span>
                     </div>
                   </div>
@@ -294,41 +339,59 @@ export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOp
                   <div className="p-4">
                     <div className="flex items-center justify-between gap-2 text-xs text-neutral-400 mb-1">
                       <span className="font-mono text-[11px]">{item.sku}</span>
-                      <span>{item.colors.join(' · ')}</span>
+                      <span>{(item.colors || []).join(' · ')}</span>
                     </div>
 
                     <h3 className="text-sm font-bold text-neutral-900 group-hover:text-amber-700 transition-colors line-clamp-1">
                       {item.name}
                     </h3>
-                    <p className="text-xs text-neutral-500 mt-1 line-clamp-2">
-                      {item.description}
-                    </p>
+                    {item.description && (
+                      <p className="text-xs text-neutral-500 mt-1 line-clamp-2">
+                        {item.description}
+                      </p>
+                    )}
 
-                    {/* Sizes chips with numeric format & stock badges */}
+                    {/* Sizes summary */}
                     <div className="mt-3 flex items-center gap-1.5 flex-wrap">
-                      <span className="text-[10px] font-bold text-slate-500">Tailles :</span>
-                      {item.sizes.map((size) => {
-                        const qty = item.sizeStock?.[size];
-                        const isOut = typeof qty === 'number' && qty <= 0;
-                        return (
-                          <span
-                            key={size}
-                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors ${
-                              isOut
-                                ? 'border-slate-200 bg-slate-100 text-slate-400 line-through'
-                                : 'border-blue-200/80 bg-blue-50/70 text-blue-900 font-semibold'
-                            }`}
-                            title={typeof qty === 'number' ? `Taille ${size} : ${qty} pièces disponibles` : `Taille ${size}`}
-                          >
-                            <span>T.{size}</span>
-                            {typeof qty === 'number' && (
-                              <span className={`text-[9px] px-1 rounded-xs font-mono font-bold ${isOut ? 'text-slate-400' : 'bg-blue-200/60 text-blue-800'}`}>
-                                {qty}
+                      {item.sizes && item.sizes.length > 0 ? (
+                        <>
+                          <span className="text-[10px] font-bold text-slate-500">Tailles :</span>
+                          {item.sizes.map((size) => {
+                            const qty = item.sizeStock?.[size];
+                            const isOut = typeof qty === 'number' && qty <= 0;
+                            return (
+                              <span
+                                key={size}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors ${
+                                  isOut
+                                    ? 'border-slate-200 bg-slate-100 text-slate-400 line-through'
+                                    : 'border-blue-200/80 bg-blue-50/70 text-blue-900 font-semibold'
+                                }`}
+                                title={
+                                  typeof qty === 'number'
+                                    ? `Taille ${size} : ${qty} pièces disponibles`
+                                    : `Taille ${size}`
+                                }
+                              >
+                                <span>T.{size}</span>
+                                {typeof qty === 'number' && (
+                                  <span
+                                    className={`text-[9px] px-1 rounded-xs font-mono font-bold ${
+                                      isOut ? 'text-slate-400' : 'bg-blue-200/60 text-blue-800'
+                                    }`}
+                                  >
+                                    {qty}
+                                  </span>
+                                )}
                               </span>
-                            )}
-                          </span>
-                        );
-                      })}
+                            );
+                          })}
+                        </>
+                      ) : (
+                        <span className="text-[11px] text-slate-500">
+                          Stock global · Taille unique
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -369,78 +432,97 @@ export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOp
           <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl animate-in zoom-in-95">
             <div className="flex items-start gap-4">
               <img
-                src={selectedItemForSize.imageUrl}
+                src={resolveProductImage(selectedItemForSize.imageUrl)}
                 alt={selectedItemForSize.name}
-                className="w-20 h-20 rounded-2xl object-cover shrink-0 border border-neutral-100"
+                onError={(e) => {
+                  e.currentTarget.src = DEFAULT_PRODUCT_IMAGE;
+                }}
+                className="w-20 h-20 rounded-2xl object-cover shrink-0 border border-neutral-100 bg-slate-100"
               />
               <div className="flex-1">
-                <span className="text-[10px] uppercase font-bold text-neutral-400 tracking-wider">
-                  {selectedItemForSize.category} · {selectedItemForSize.sku}
+                <span className="text-[10px] font-bold text-neutral-400 tracking-wide">
+                  {formatCategoryLabel(selectedItemForSize.category, availableCategories)} · {selectedItemForSize.sku}
                 </span>
                 <h3 className="text-base font-bold text-neutral-900 leading-snug">
                   {selectedItemForSize.name}
                 </h3>
-                <p className="text-sm font-bold text-neutral-900 font-mono mt-1">
+                <p className="text-sm font-bold text-neutral-900 font-mono tabular-nums mt-1">
                   {selectedItemForSize.price.toLocaleString('fr-FR')} FCFA
                 </p>
               </div>
             </div>
 
-            {/* Size selection */}
-            <div className="mt-5">
-              <div className="flex items-center justify-between mb-2">
-                <label className="block text-xs font-bold text-neutral-800">
-                  Choisir la taille numérique :
-                </label>
-                {selectedItemForSize.sizeStock && typeof selectedItemForSize.sizeStock[chosenSize] === 'number' && (
-                  <span className="text-[11px] font-semibold text-blue-700">
-                    Stock taille {chosenSize} : {selectedItemForSize.sizeStock[chosenSize]} pcs
-                  </span>
-                )}
+            {addModalError && (
+              <div role="alert" className="mt-4 p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+                {addModalError}
               </div>
-              <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
-                {selectedItemForSize.sizes.map((size) => {
-                  const sizeQty = selectedItemForSize.sizeStock?.[size];
-                  const isOut = typeof sizeQty === 'number' && sizeQty <= 0;
-                  const isSelected = chosenSize === size;
-                  return (
-                    <button
-                      key={size}
-                      type="button"
-                      disabled={isOut}
-                      onClick={() => {
-                        setChosenSize(size);
-                        setChosenQty(1);
-                      }}
-                      className={`p-2 rounded-xl text-xs font-semibold border transition-all flex flex-col items-center justify-center cursor-pointer ${
-                        isOut
-                          ? 'border-neutral-200 bg-neutral-100 text-neutral-400 opacity-60 cursor-not-allowed'
-                          : isSelected
-                          ? 'border-blue-600 bg-blue-600 text-white shadow-xs scale-102 ring-1 ring-blue-700'
-                          : 'border-neutral-200 bg-white text-neutral-800 hover:border-blue-400 hover:bg-blue-50/30'
-                      }`}
-                    >
-                      <span className="font-bold text-xs">Taille {size}</span>
-                      <span
-                        className={`text-[10px] mt-0.5 ${
-                          isSelected
-                            ? 'text-blue-100'
-                            : isOut
-                            ? 'text-rose-500 font-medium'
-                            : 'text-neutral-500 font-medium'
+            )}
+
+            {/* Size selection (skipped when article uses simple global stock) */}
+            {selectedItemForSize.sizes && selectedItemForSize.sizes.length > 0 ? (
+              <div className="mt-5">
+                <div className="flex items-center justify-between mb-2">
+                  <label className="block text-xs font-bold text-neutral-800">
+                    Choisir la taille :
+                  </label>
+                  {selectedItemForSize.sizeStock && typeof selectedItemForSize.sizeStock[chosenSize] === 'number' && (
+                    <span className="text-[11px] font-semibold text-blue-700 tabular-nums">
+                      Stock taille {chosenSize} : {selectedItemForSize.sizeStock[chosenSize]} pcs
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                  {selectedItemForSize.sizes.map((size) => {
+                    const sizeQty = selectedItemForSize.sizeStock?.[size];
+                    const isOut = typeof sizeQty === 'number' && sizeQty <= 0;
+                    const isSelected = chosenSize === size;
+                    return (
+                      <button
+                        key={size}
+                        type="button"
+                        disabled={isOut}
+                        onClick={() => {
+                          setChosenSize(size);
+                          setChosenQty(1);
+                          setAddModalError(null);
+                        }}
+                        className={`p-2 rounded-xl text-xs font-semibold border transition-all flex flex-col items-center justify-center cursor-pointer ${
+                          isOut
+                            ? 'border-neutral-200 bg-neutral-100 text-neutral-400 opacity-60 cursor-not-allowed'
+                            : isSelected
+                            ? 'border-blue-600 bg-blue-600 text-white shadow-xs ring-1 ring-blue-700'
+                            : 'border-neutral-200 bg-white text-neutral-800 hover:border-blue-400 hover:bg-blue-50/30'
                         }`}
                       >
-                        {isOut
-                          ? 'Épuisé'
-                          : typeof sizeQty === 'number'
-                          ? `${sizeQty} en stock`
-                          : 'Disponible'}
-                      </span>
-                    </button>
-                  );
-                })}
+                        <span className="font-bold text-xs">Taille {size}</span>
+                        <span
+                          className={`text-[10px] mt-0.5 tabular-nums ${
+                            isSelected
+                              ? 'text-blue-100'
+                              : isOut
+                              ? 'text-rose-500 font-medium'
+                              : 'text-neutral-500 font-medium'
+                          }`}
+                        >
+                          {isOut
+                            ? 'Épuisé'
+                            : typeof sizeQty === 'number'
+                            ? `${sizeQty} en stock`
+                            : 'Disponible'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="mt-4 pt-3 border-t border-neutral-100 flex items-center justify-between text-xs text-neutral-600">
+                <span>Stock global · Taille unique</span>
+                <span className="font-mono tabular-nums font-semibold text-neutral-900">
+                  {selectedItemForSize.stock} disponible{selectedItemForSize.stock > 1 ? 's' : ''}
+                </span>
+              </div>
+            )}
 
             {/* Quantity */}
             <div className="mt-5">

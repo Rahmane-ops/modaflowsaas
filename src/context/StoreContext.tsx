@@ -9,6 +9,7 @@ import {
   CashCountingMode,
   CashRegisterClosing,
   CashRegisterSession,
+  CategoryOption,
   Client,
   ClothingCategory,
   ClothingItem,
@@ -20,6 +21,7 @@ import {
   PaymentMethod,
   PaymentSplit,
   PermissionKey,
+  StoreCategory,
   StoreInvitation,
   StoreMember,
   SubscriptionPlan,
@@ -28,6 +30,13 @@ import {
   UserRole,
   UserSession,
 } from '../types';
+import {
+  buildCategorySkuPrefix,
+  hasCostPrice,
+  mergeBoutiqueCategories,
+  normalizeCategorySlug,
+  resolveProductImage,
+} from '../utils/categoryUtils';
 import {
   EMPTY_CASH_BREAKDOWN,
   formatPaymentSplitsSummary,
@@ -100,6 +109,7 @@ import {
   subscribeToBoutiqueTransactions,
   subscribeToBoutiqueCashClosings,
   subscribeToBoutiqueCashSessions,
+  subscribeToBoutiqueCategories,
   subscribeToBoutiqueAuditLogs,
   subscribeToBoutiqueMembers,
   subscribeToBoutiqueInvitations,
@@ -107,6 +117,7 @@ import {
   findBoutiquesByEmailOrId,
   saveBoutiqueToFirestore,
   saveClothingItemToFirestore,
+  saveStoreCategoryToFirestore,
   updateClothingItemInFirestore,
   deleteClothingItemFromFirestore,
   executeOrderSaleTransaction,
@@ -260,6 +271,16 @@ interface StoreContextType {
 
   // Clothing inventory management (Real Firestore)
   clothes: ClothingItem[];
+  customCategories: StoreCategory[];
+  availableCategories: CategoryOption[];
+  addCustomCategory: (
+    rawLabel: string
+  ) => Promise<{
+    success: boolean;
+    category?: CategoryOption;
+    alreadyExists?: boolean;
+    message?: string;
+  }>;
   addClothingItem: (itemData: Omit<ClothingItem, 'id' | 'sku'>) => Promise<void>;
   updateClothingItem: (id: string, updates: Partial<ClothingItem>) => Promise<void>;
   adjustStock: (id: string, delta: number) => Promise<void>;
@@ -588,8 +609,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>(() => INITIAL_AUDIT_LOGS);
   const [cashRegisterClosings, setCashRegisterClosings] = useState<CashRegisterClosing[]>(() => INITIAL_CASH_CLOSINGS);
   const [cashSessions, setCashSessions] = useState<CashRegisterSession[]>([]);
+  const [customCategories, setCustomCategories] = useState<StoreCategory[]>([]);
   const [storeMembers, setStoreMembers] = useState<StoreMember[]>(INITIAL_STORE_MEMBERS);
   const [invitations, setInvitations] = useState<StoreInvitation[]>(INITIAL_INVITATIONS);
+
+  const availableCategories = useMemo(
+    () => mergeBoutiqueCategories(customCategories, clothes),
+    [customCategories, clothes]
+  );
 
   // Auto-cleanup migration: Purge old demo boutiques & fake users from browser localStorage
   useEffect(() => {
@@ -1000,6 +1027,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setTransactions([]);
     setCashRegisterClosings([]);
     setCashSessions([]);
+    setCustomCategories([]);
     setAuditLogs([]);
     setStoreMembers([]);
     setInvitations([]);
@@ -1097,6 +1125,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setInvitations(invs);
     });
 
+    // 9. Custom product categories subscription scoped strictly to active boutique
+    const unsubCategories = subscribeToBoutiqueCategories(activeBoutiqueId, (cats) => {
+      if (!isEffectActive) return;
+      setCustomCategories(cats);
+    });
+
     return () => {
       isEffectActive = false;
       unsubClothes();
@@ -1108,6 +1142,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       unsubAuditLogs();
       unsubMembers();
       unsubInvitations();
+      unsubCategories();
     };
   }, [firebaseUser, currentBoutique?.id, isFirebaseLoading]);
 
@@ -1902,6 +1937,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setAuditLogs([]);
     setCashRegisterClosings([]);
     setCashSessions([]);
+    setCustomCategories([]);
     setStoreMembers([]);
     setInvitations([]);
     setCart([]);
@@ -2010,15 +2046,32 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const id = `cloth-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-    const prefix = (itemData.category || 'art').substring(0, 3).toUpperCase();
+    const normalizedCategory = normalizeCategorySlug(itemData.category || 'autre') || 'autre';
+    const prefix = buildCategorySkuPrefix(normalizedCategory);
     const sku = `${prefix}-${Math.floor(1000 + Math.random() * 9000)}`;
 
     const newItem: ClothingItem = {
       ...itemData,
       id,
       sku,
+      category: normalizedCategory,
+      price: Math.max(0, Number(itemData.price) || 0),
+      stock: Math.max(0, Number(itemData.stock) || 0),
+      minStockAlert: Math.max(0, Number(itemData.minStockAlert) || 0),
+      sizes: Array.isArray(itemData.sizes) ? itemData.sizes : [],
+      imageUrl: resolveProductImage(itemData.imageUrl),
       boutiqueId: targetBoutiqueId,
     };
+
+    if (hasCostPrice(itemData.costPrice)) {
+      newItem.costPrice = itemData.costPrice;
+    } else {
+      delete newItem.costPrice;
+    }
+
+    if (!itemData.sizeStock || Object.keys(itemData.sizeStock).length === 0) {
+      delete newItem.sizeStock;
+    }
 
     // Optimistic local update avec persistance immédiate dans le cache boutique
     setClothes((prev) => {
@@ -2043,12 +2096,117 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       actorName: currentUser.name,
       role: currentUser.role,
       action: 'Nouvel article ajouté',
-      details: `${newItem.name} (${newItem.price.toLocaleString('fr-FR')} FCFA, ${newItem.stock} pièces en stock) ajouté au catalogue.`,
+      details: `${newItem.name} (${newItem.price.toLocaleString('fr-FR')} FCFA, ${newItem.stock} pièces en stock${newItem.sizes.length === 0 ? ', stock global sans taille' : ''}) ajouté au catalogue.`,
       boutiqueId: targetBoutiqueId,
     };
     try {
       await saveAuditLogToFirestore(log);
     } catch {}
+  };
+
+  const addCustomCategory = async (
+    rawLabel: string
+  ): Promise<{
+    success: boolean;
+    category?: CategoryOption;
+    alreadyExists?: boolean;
+    message?: string;
+  }> => {
+    if (!hasPermission('categories.create') && !hasPermission('products.create')) {
+      return {
+        success: false,
+        message: "Vous n'avez pas l'autorisation d'ajouter une catégorie.",
+      };
+    }
+
+    const cleanLabel = rawLabel.trim().replace(/\s+/g, ' ');
+    if (cleanLabel.length < 2) {
+      return {
+        success: false,
+        message: 'Le nom de la catégorie doit contenir au moins 2 caractères.',
+      };
+    }
+    if (cleanLabel.length > 50) {
+      return {
+        success: false,
+        message: 'Le nom de la catégorie ne peut pas dépasser 50 caractères.',
+      };
+    }
+
+    const slug = normalizeCategorySlug(cleanLabel);
+    if (!slug) {
+      return {
+        success: false,
+        message: 'Veuillez saisir un nom de catégorie valide (lettres ou chiffres).',
+      };
+    }
+
+    const existing = availableCategories.find((c) => c.slug === slug);
+    if (existing) {
+      return {
+        success: true,
+        category: existing,
+        alreadyExists: true,
+        message: `La catégorie « ${existing.label} » existe déjà et a été sélectionnée.`,
+      };
+    }
+
+    const targetBoutiqueId =
+      currentBoutique.id || currentUser.boutiqueId || (boutiques.length > 0 ? boutiques[0].id : '');
+    if (!targetBoutiqueId) {
+      return {
+        success: false,
+        message: "Aucune boutique active n'est sélectionnée.",
+      };
+    }
+
+    const safeStoreSegment = targetBoutiqueId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    const id = `cat_${safeStoreSegment}_${slug}`.slice(0, 120);
+
+    const newCategory: StoreCategory = {
+      id,
+      storeId: targetBoutiqueId,
+      slug,
+      label: cleanLabel,
+      createdAt: new Date().toISOString(),
+      createdBy: currentUser.name,
+    };
+
+    setCustomCategories((prev) => {
+      if (prev.some((c) => c.slug === slug)) return prev;
+      return [...prev, newCategory].sort((a, b) =>
+        a.label.localeCompare(b.label, 'fr', { sensitivity: 'base' })
+      );
+    });
+
+    try {
+      await saveStoreCategoryToFirestore(newCategory);
+    } catch (err: any) {
+      setCustomCategories((prev) => prev.filter((c) => c.id !== id));
+      return {
+        success: false,
+        message: err?.message || "Impossible d'enregistrer la catégorie en ligne.",
+      };
+    }
+
+    const log: AuditLog = {
+      id: `log-${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
+      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 16),
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Nouvelle catégorie créée',
+      details: `Catégorie « ${cleanLabel} » ajoutée à la boutique ${currentBoutique.name}.`,
+      boutiqueId: targetBoutiqueId,
+    };
+    try {
+      await saveAuditLogToFirestore(log);
+    } catch {}
+
+    return {
+      success: true,
+      category: { slug, label: cleanLabel, isDefault: false },
+      alreadyExists: false,
+    };
   };
 
   const updateClothingItem = async (id: string, updates: Partial<ClothingItem>) => {
@@ -3292,6 +3450,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setAuditLogs([]);
     setCashRegisterClosings([]);
     setCashSessions([]);
+    setCustomCategories([]);
     setCart([]);
   };
 
@@ -4119,6 +4278,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setAuditLogs([]);
     setCashRegisterClosings([]);
     setCashSessions([]);
+    setCustomCategories([]);
     setStoreMembers([]);
     setInvitations([]);
     setCart([]);
@@ -4384,6 +4544,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         activeTab,
         setActiveTab,
         clothes,
+        customCategories,
+        availableCategories,
+        addCustomCategory,
         addClothingItem,
         updateClothingItem,
         adjustStock,

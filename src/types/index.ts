@@ -147,8 +147,7 @@ export interface StoreInvitation {
   createdAt: string;
 }
 
-export type ClothingCategory = 
-  | 'tous'
+export type DefaultClothingCategory =
   | 'robes'
   | 'hauts'
   | 'ensembles'
@@ -156,16 +155,33 @@ export type ClothingCategory =
   | 'combinaisons'
   | 'accessoires';
 
+export type ClothingCategory = 'tous' | DefaultClothingCategory | (string & {});
+
+export interface StoreCategory {
+  id: string;
+  storeId: string;
+  slug: string;
+  label: string;
+  createdAt: string;
+  createdBy?: string;
+}
+
+export interface CategoryOption {
+  slug: string;
+  label: string;
+  isDefault?: boolean;
+}
+
 export interface ClothingItem {
   id: string;
   sku: string;
   name: string;
-  category: 'robes' | 'hauts' | 'ensembles' | 'pantalons' | 'combinaisons' | 'accessoires';
+  category: string;
   price: number; // in FCFA
-  costPrice: number; // Prix de revient/achat
+  costPrice?: number; // Prix de revient/achat (facultatif)
   stock: number;
   minStockAlert: number;
-  sizes: string[];
+  sizes: string[]; // Peut être vide [] pour un article en stock global simple
   sizeStock?: Record<string, number>; // Quantité de stock disponible par taille (ex: { "36": 5, "38": 10, "40": 4 })
   colors: string[];
   imageUrl: string;

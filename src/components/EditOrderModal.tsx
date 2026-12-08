@@ -14,6 +14,7 @@ import {
   ArrowRight
 } from 'lucide-react';
 import { ClothingItem, Order, OrderItem, PaymentMethod } from '../types';
+import { DEFAULT_PRODUCT_IMAGE, resolveProductImage } from '../utils/categoryUtils';
 
 interface EditOrderModalProps {
   order: Order | null;
@@ -51,7 +52,9 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({
   // Exchange article selector
   const [isAddingExchange, setIsAddingExchange] = useState(false);
   const [selectedExchangeClothId, setSelectedExchangeClothId] = useState(clothes[0]?.id || '');
-  const [selectedExchangeSize, setSelectedExchangeSize] = useState('38');
+  const [selectedExchangeSize, setSelectedExchangeSize] = useState(
+    clothes[0]?.sizes && clothes[0].sizes.length > 0 ? clothes[0].sizes[0] : 'Unique'
+  );
   const [selectedExchangeQty, setSelectedExchangeQty] = useState(1);
 
   if (!order) return null;
@@ -219,9 +222,12 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <img
-                        src={item.imageUrl}
+                        src={resolveProductImage(item.imageUrl)}
                         alt={item.clothingName}
-                        className="w-12 h-12 rounded-xl object-cover shrink-0 border border-neutral-100"
+                        onError={(e) => {
+                          e.currentTarget.src = DEFAULT_PRODUCT_IMAGE;
+                        }}
+                        className="w-12 h-12 rounded-xl object-cover shrink-0 border border-neutral-100 bg-slate-100"
                       />
                       <div className="min-w-0">
                         <p className="font-bold text-neutral-900 truncate">{item.clothingName}</p>
@@ -268,7 +274,16 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({
                   <label className="block text-[11px] text-neutral-500 mb-1">Vêtement du catalogue</label>
                   <select
                     value={selectedExchangeClothId}
-                    onChange={(e) => setSelectedExchangeClothId(e.target.value)}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setSelectedExchangeClothId(nextId);
+                      const nextCloth = clothes.find((c) => c.id === nextId);
+                      setSelectedExchangeSize(
+                        nextCloth?.sizes && nextCloth.sizes.length > 0
+                          ? nextCloth.sizes[0]
+                          : 'Unique'
+                      );
+                    }}
                     className="w-full px-3 py-2 rounded-xl border border-neutral-200 bg-white text-xs font-semibold"
                   >
                     {clothes.map((c) => (
@@ -288,12 +303,14 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({
                   >
                     {(() => {
                       const sel = clothes.find((c) => c.id === selectedExchangeClothId);
-                      const szList = sel?.sizes?.length ? sel.sizes : ['34', '36', '38', '40', '42', '44', '46'];
+                      const hasSizes = Boolean(sel?.sizes && sel.sizes.length > 0);
+                      const szList = hasSizes ? sel!.sizes : ['Unique'];
                       return szList.map((sz) => {
-                        const st = sel?.sizeStock?.[sz];
+                        const st = hasSizes ? sel?.sizeStock?.[sz] : sel?.stock;
                         return (
                           <option key={sz} value={sz}>
-                            Taille {sz} {typeof st === 'number' ? `(${st} en stock)` : ''}
+                            {sz === 'Unique' ? 'Taille unique' : `Taille ${sz}`}{' '}
+                            {typeof st === 'number' ? `(${st} en stock)` : ''}
                           </option>
                         );
                       });

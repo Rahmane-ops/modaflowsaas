@@ -31,15 +31,15 @@
         "id": { "type": "string", "maxLength": 128 },
         "sku": { "type": "string", "maxLength": 64 },
         "name": { "type": "string", "maxLength": 150 },
-        "category": { "type": "string", "maxLength": 50 },
+        "category": { "type": "string", "maxLength": 64, "description": "Default or custom boutique category slug" },
         "price": { "type": "number" },
-        "costPrice": { "type": "number" },
+        "costPrice": { "type": "number", "description": "Optional purchase/cost price in FCFA" },
         "stock": { "type": "number" },
         "minStockAlert": { "type": "number" },
-        "sizes": { "type": "array" },
-        "sizeStock": { "type": "object", "description": "Mapping of numeric size to available stock quantity" },
+        "sizes": { "type": "array", "description": "Optional list of sizes; empty array denotes simple global stock" },
+        "sizeStock": { "type": "object", "description": "Optional mapping of size to available stock quantity" },
         "colors": { "type": "array" },
-        "imageUrl": { "type": "string", "maxLength": 500 },
+        "imageUrl": { "type": "string", "maxLength": 500, "description": "Product image URL or generic default placeholder" },
         "description": { "type": "string", "maxLength": 1000 },
         "boutiqueId": { "type": "string", "maxLength": 128 }
       },
@@ -193,6 +193,20 @@
         "createdAt": { "type": "string", "maxLength": 50 }
       },
       "required": ["id", "storeId", "email", "role", "token", "status"]
+    },
+    "StoreCategory": {
+      "title": "StoreCategory",
+      "description": "Custom product category scoped to a single boutique",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "slug": { "type": "string", "maxLength": 64 },
+        "label": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "createdBy": { "type": "string", "maxLength": 120 }
+      },
+      "required": ["id", "storeId", "slug", "label", "createdAt"]
     },
     "CashRegisterSession": {
       "title": "CashRegisterSession",
@@ -416,6 +430,10 @@
     "/store_invitations/{invitationId}": {
       "schema": { "$ref": "#/entities/StoreInvitation" },
       "description": "Boutique team invitations"
+    },
+    "/store_categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/StoreCategory" },
+      "description": "Per-boutique custom clothing and product categories"
     },
     "/cash_sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/CashRegisterSession" },

@@ -20,6 +20,7 @@ import {
 import { Order, OrderPaymentMethod, PaymentSplit } from '../types';
 import { formatPaymentSplitsSummary, getOrderPaymentSplits } from '../utils/paymentUtils';
 import { SplitPaymentSelector, SplitPaymentValue } from './SplitPaymentSelector';
+import { DEFAULT_PRODUCT_IMAGE, resolveProductImage } from '../utils/categoryUtils';
 
 interface DeliveryViewProps {
   onViewInvoice: (order: Order) => void;
@@ -330,9 +331,12 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({
                             <div key={idx} className="py-2 flex items-center justify-between gap-3">
                               <div className="flex items-center gap-2.5 min-w-0">
                                 <img
-                                  src={item.imageUrl}
+                                  src={resolveProductImage(item.imageUrl)}
                                   alt={item.clothingName}
-                                  className="w-10 h-10 rounded-lg object-cover shrink-0 border border-neutral-200"
+                                  onError={(e) => {
+                                    e.currentTarget.src = DEFAULT_PRODUCT_IMAGE;
+                                  }}
+                                  className="w-10 h-10 rounded-lg object-cover shrink-0 border border-neutral-200 bg-slate-100"
                                 />
                                 <div className="min-w-0">
                                   <p className="text-xs font-bold text-neutral-900 truncate">

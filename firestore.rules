@@ -407,6 +407,49 @@ service cloud.firestore {
         );
     }
 
+    // Store Custom Categories (Boutique-scoped product categories, uses storeId)
+    match /store_categories/{categoryId} {
+      allow get: if isSignedIn() && isValidId(categoryId) && (
+        isSuperAdmin() ||
+        ('storeId' in existing() && isTenantMember(existing().storeId))
+      );
+      allow list: if isSignedIn() && (
+        isSuperAdmin() ||
+        ('storeId' in existing() && hasStoreAccessInProfile(existing().storeId))
+      );
+      allow create: if isSignedIn() && isValidId(categoryId) &&
+        'storeId' in incoming() &&
+        incoming().storeId is string &&
+        incoming().storeId.size() > 0 &&
+        'slug' in incoming() &&
+        incoming().slug is string &&
+        incoming().slug.size() > 0 &&
+        incoming().slug.size() <= 64 &&
+        'label' in incoming() &&
+        incoming().label is string &&
+        incoming().label.size() >= 2 &&
+        incoming().label.size() <= 60 && (
+          isSuperAdmin() ||
+          isBoutiqueOwner(incoming().storeId) ||
+          (isTenantMember(incoming().storeId) && callerRole() in ['owner', 'admin', 'manager', 'stock_manager'])
+        );
+      allow update: if isSignedIn() && isValidId(categoryId) &&
+        'storeId' in existing() &&
+        (!('storeId' in incoming()) || incoming().storeId == existing().storeId) &&
+        (!('label' in incoming()) || (incoming().label is string && incoming().label.size() >= 2 && incoming().label.size() <= 60)) && (
+          isSuperAdmin() ||
+          isBoutiqueOwner(existing().storeId) ||
+          (isTenantMember(existing().storeId) && callerRole() in ['owner', 'admin', 'manager', 'stock_manager'])
+        );
+      allow delete: if isSignedIn() && isValidId(categoryId) && (
+        isSuperAdmin() ||
+        ('storeId' in existing() && (
+          isBoutiqueOwner(existing().storeId) ||
+          (isTenantMember(existing().storeId) && callerRole() in ['owner', 'admin'])
+        ))
+      );
+    }
+
     // Clients CRM
     match /clients/{clientId} {
       allow get: if isSignedIn() && isValidId(clientId) && (

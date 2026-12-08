@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { OrderDiscount, Order, OrderPaymentMethod, PaymentSplit } from '../types';
 import { SplitPaymentSelector, SplitPaymentValue } from './SplitPaymentSelector';
+import { DEFAULT_PRODUCT_IMAGE, resolveProductImage } from '../utils/categoryUtils';
 
 interface NewOrderModalProps {
   isOpen: boolean;
@@ -254,9 +255,12 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <img
-                        src={item.imageUrl}
+                        src={resolveProductImage(item.imageUrl)}
                         alt={item.clothingName}
-                        className="w-12 h-12 rounded-lg object-cover shrink-0"
+                        onError={(e) => {
+                          e.currentTarget.src = DEFAULT_PRODUCT_IMAGE;
+                        }}
+                        className="w-12 h-12 rounded-lg object-cover shrink-0 bg-slate-100"
                       />
                       <div className="min-w-0">
                         <p className="text-xs font-bold text-neutral-900 truncate">

@@ -14,6 +14,13 @@ import {
   Trash2
 } from 'lucide-react';
 import { ClothingCategory, ClothingItem } from '../types';
+import {
+  DEFAULT_PRODUCT_IMAGE,
+  formatCategoryLabel,
+  hasCostPrice,
+  normalizeCategorySlug,
+  resolveProductImage,
+} from '../utils/categoryUtils';
 
 interface InventoryViewProps {
   onOpenNewProduct: () => void;
@@ -22,6 +29,7 @@ interface InventoryViewProps {
 export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }) => {
   const {
     clothes,
+    availableCategories,
     adjustStock,
     updateClothingItem,
     deleteClothingItem,
@@ -35,6 +43,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
   const [selectedCategory, setSelectedCategory] = useState<ClothingCategory>('tous');
   const [editingStockId, setEditingStockId] = useState<string | null>(null);
   const [customStockValue, setCustomStockValue] = useState<number>(0);
+
+  useEffect(() => {
+    if (
+      selectedCategory !== 'tous' &&
+      !availableCategories.some((c) => c.slug === selectedCategory)
+    ) {
+      setSelectedCategory('tous');
+    }
+  }, [availableCategories, selectedCategory]);
 
   const memberRecord = storeMembers.find(
     (m) => m.storeId === currentBoutique.id && (m.userId === currentUser.id || m.email === currentUser.email)
@@ -53,13 +70,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
   const totalStockValue = clothes.reduce((sum, c) => sum + c.stock * c.price, 0);
 
   const filteredClothes = clothes.filter((item) => {
-    if (selectedCategory !== 'tous' && item.category !== selectedCategory) return false;
+    if (
+      selectedCategory !== 'tous' &&
+      item.category !== selectedCategory &&
+      normalizeCategorySlug(item.category) !== selectedCategory
+    ) {
+      return false;
+    }
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
+      const catLabel = formatCategoryLabel(item.category, availableCategories).toLowerCase();
       return (
         item.name.toLowerCase().includes(q) ||
         item.sku.toLowerCase().includes(q) ||
-        item.category.toLowerCase().includes(q)
+        item.category.toLowerCase().includes(q) ||
+        catLabel.includes(q)
       );
     }
     return true;
@@ -78,22 +103,34 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
     setEditingStockId(null);
   };
 
-  // Size stock management modal state
+  // Size & global stock management modal state
   const [sizeModalItem, setSizeModalItem] = useState<ClothingItem | null>(null);
+  const [sizeModalMode, setSizeModalMode] = useState<'simple' | 'sizes'>('simple');
+  const [modalSimpleStock, setModalSimpleStock] = useState<number>(0);
   const [modalSizeStock, setModalSizeStock] = useState<Record<string, number>>({});
   const [modalSizes, setModalSizes] = useState<string[]>([]);
   const [newModalSize, setNewModalSize] = useState('');
   const [isSavingSizeStock, setIsSavingSizeStock] = useState(false);
+  const [sizeModalError, setSizeModalError] = useState<string | null>(null);
 
   const handleOpenSizeModal = (item: ClothingItem) => {
     setSizeModalItem(item);
-    const szList = (item.sizes && item.sizes.length > 0) ? item.sizes : ['36', '38', '40', '42'];
-    setModalSizes(szList);
-    const initialMap: Record<string, number> = {};
-    szList.forEach((sz) => {
-      initialMap[sz] = item.sizeStock?.[sz] ?? Math.max(0, Math.floor(item.stock / szList.length));
-    });
-    setModalSizeStock(initialMap);
+    setSizeModalError(null);
+    const hasDefinedSizes = Array.isArray(item.sizes) && item.sizes.length > 0;
+    setSizeModalMode(hasDefinedSizes ? 'sizes' : 'simple');
+    setModalSimpleStock(Math.max(0, Number(item.stock) || 0));
+    if (hasDefinedSizes) {
+      setModalSizes(item.sizes);
+      const initialMap: Record<string, number> = {};
+      item.sizes.forEach((sz) => {
+        initialMap[sz] =
+          item.sizeStock?.[sz] ?? Math.max(0, Math.floor(item.stock / item.sizes.length));
+      });
+      setModalSizeStock(initialMap);
+    } else {
+      setModalSizes([]);
+      setModalSizeStock({});
+    }
   };
 
   const handleModalSizeQtyChange = (size: string, qty: number) => {
@@ -106,6 +143,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
   const handleModalAddSize = () => {
     const clean = newModalSize.trim().replace(/^T\./i, '');
     if (!clean) return;
+    setSizeModalError(null);
     if (!modalSizes.includes(clean)) {
       const updatedSizes = [...modalSizes, clean].sort((a, b) => (Number(a) || 0) - (Number(b) || 0));
       setModalSizes(updatedSizes);
@@ -124,17 +162,30 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
 
   const handleSaveModalSizeStock = async () => {
     if (!sizeModalItem) return;
+    setSizeModalError(null);
     setIsSavingSizeStock(true);
     try {
-      const newTotalStock = Object.values(modalSizeStock).reduce((a, b) => a + b, 0);
-      await updateClothingItem(sizeModalItem.id, {
-        sizes: modalSizes.length ? modalSizes : ['38'],
-        sizeStock: modalSizeStock,
-        stock: newTotalStock,
-      });
+      if (sizeModalMode === 'simple' || modalSizes.length === 0) {
+        const cleanStock = Math.max(0, Number(modalSimpleStock) || 0);
+        await updateClothingItem(sizeModalItem.id, {
+          sizes: [],
+          sizeStock: undefined,
+          stock: cleanStock,
+        });
+      } else {
+        const newTotalStock = modalSizes.reduce(
+          (sum, sz) => sum + Math.max(0, Number(modalSizeStock[sz]) || 0),
+          0
+        );
+        await updateClothingItem(sizeModalItem.id, {
+          sizes: modalSizes,
+          sizeStock: modalSizeStock,
+          stock: newTotalStock,
+        });
+      }
       setSizeModalItem(null);
     } catch (err: any) {
-      alert(`Erreur lors de l'enregistrement : ${err.message || err}`);
+      setSizeModalError(`Erreur lors de l'enregistrement : ${err.message || err}`);
     } finally {
       setIsSavingSizeStock(false);
     }
@@ -343,17 +394,29 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
           </div>
 
           <div className="flex items-center gap-1 overflow-x-auto pb-1 scrollbar-none">
-            {(['tous', 'robes', 'hauts', 'ensembles', 'pantalons'] as ClothingCategory[]).map((cat) => (
+            <button
+              type="button"
+              onClick={() => setSelectedCategory('tous')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                selectedCategory === 'tous'
+                  ? 'bg-neutral-900 text-white'
+                  : 'bg-neutral-100 text-neutral-600 hover:bg-neutral-200'
+              }`}
+            >
+              Tous
+            </button>
+            {availableCategories.map((cat) => (
               <button
-                key={cat}
-                onClick={() => setSelectedCategory(cat)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold capitalize whitespace-nowrap transition-colors ${
-                  selectedCategory === cat
+                key={cat.slug}
+                type="button"
+                onClick={() => setSelectedCategory(cat.slug)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  selectedCategory === cat.slug
                     ? 'bg-neutral-900 text-white'
                     : 'bg-neutral-100 text-neutral-600 hover:bg-neutral-200'
                 }`}
               >
-                {cat}
+                {cat.label}
               </button>
             ))}
           </div>
@@ -424,22 +487,28 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
                 </tr>
               ) : (
                 filteredClothes.map((item) => {
-                const margin = item.price - item.costPrice;
-                const marginPct = Math.round((margin / item.price) * 100);
+                const costPriceValue = hasCostPrice(item.costPrice) ? item.costPrice : null;
+                const margin = costPriceValue !== null ? item.price - costPriceValue : null;
+                const marginPct =
+                  costPriceValue !== null && item.price > 0
+                    ? Math.round(((item.price - costPriceValue) / item.price) * 100)
+                    : null;
                 const isCritical = item.stock <= item.minStockAlert;
+                const hasSizes = Array.isArray(item.sizes) && item.sizes.length > 0;
+                const categoryLabel = formatCategoryLabel(item.category, availableCategories);
 
                 return (
                   <tr key={item.id} className="hover:bg-neutral-50/60 transition-colors">
                     <td className="py-3 px-4">
                       <div className="flex items-center gap-3">
                         <img
-                          src={item.imageUrl}
+                          src={resolveProductImage(item.imageUrl)}
                           alt={item.name}
                           referrerPolicy="no-referrer"
                           onError={(e) => {
-                            e.currentTarget.src = '/src/assets/images/fashion_robe_soie_1792167170521.jpg';
+                            e.currentTarget.src = DEFAULT_PRODUCT_IMAGE;
                           }}
-                          className="w-10 h-10 rounded-lg object-cover shrink-0 border border-neutral-200"
+                          className="w-10 h-10 rounded-lg object-cover shrink-0 border border-neutral-200 bg-slate-100"
                         />
                         <div>
                           <p className="font-bold text-neutral-900">{item.name}</p>
@@ -448,51 +517,83 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
                       </div>
                     </td>
 
-                    <td className="py-3 px-4 capitalize font-medium text-neutral-600">
-                      {item.category}
+                    <td className="py-3 px-4 font-medium text-neutral-600">
+                      {categoryLabel}
                     </td>
 
                     <td className="py-3 px-4">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        {item.sizes.map((s) => {
-                          const qty = item.sizeStock?.[s];
-                          const isZero = typeof qty === 'number' && qty <= 0;
-                          return (
-                            <span
-                              key={s}
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
-                                isZero
-                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                  : 'bg-blue-50 text-blue-900 border-blue-200/80'
-                              }`}
-                              title={typeof qty === 'number' ? `Taille ${s} : ${qty} pièces disponibles` : `Taille ${s}`}
+                      {hasSizes ? (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {item.sizes.map((s) => {
+                            const qty = item.sizeStock?.[s];
+                            const isZero = typeof qty === 'number' && qty <= 0;
+                            return (
+                              <span
+                                key={s}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                  isZero
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : 'bg-blue-50 text-blue-900 border-blue-200/80'
+                                }`}
+                                title={
+                                  typeof qty === 'number'
+                                    ? `Taille ${s} : ${qty} pièces disponibles`
+                                    : `Taille ${s}`
+                                }
+                              >
+                                <span>T.{s}</span>
+                                {typeof qty === 'number' && (
+                                  <span
+                                    className={`font-mono text-[9px] px-1 rounded-xs ${
+                                      isZero
+                                        ? 'bg-rose-100 text-rose-800'
+                                        : 'bg-white text-blue-800 font-bold'
+                                    }`}
+                                  >
+                                    {qty}
+                                  </span>
+                                )}
+                              </span>
+                            );
+                          })}
+                          {canAdjustStock && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenSizeModal(item)}
+                              className="px-1.5 py-0.5 rounded text-[10px] font-bold text-blue-700 hover:text-blue-900 hover:bg-blue-50 border border-blue-200 transition-colors cursor-pointer"
+                              title="Gérer les stocks par taille"
                             >
-                              <span>T.{s}</span>
-                              {typeof qty === 'number' && (
-                                <span className={`font-mono text-[9px] px-1 rounded-xs ${isZero ? 'bg-rose-100 text-rose-800' : 'bg-white text-blue-800 font-bold'}`}>
-                                  {qty}
-                                </span>
-                              )}
-                            </span>
-                          );
-                        })}
-                        {canAdjustStock && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenSizeModal(item)}
-                            className="px-1.5 py-0.5 rounded text-[10px] font-bold text-blue-700 hover:text-blue-900 hover:bg-blue-50 border border-blue-200 transition-colors cursor-pointer"
-                            title="Gérer les stocks par taille numérique"
-                          >
-                            + Gérer
-                          </button>
-                        )}
-                      </div>
+                              Gérer
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2 text-[11px] text-neutral-500">
+                          <span>Stock global · Sans taille</span>
+                          {canAdjustStock && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenSizeModal(item)}
+                              className="text-[10px] font-semibold text-blue-600 hover:text-blue-800 cursor-pointer whitespace-nowrap"
+                              title="Modifier le stock global ou ajouter des tailles"
+                            >
+                              + Tailles
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </td>
 
-                    {/* Prix d'achat masqué si non autorisé */}
+                    {/* Prix d'achat masqué si non autorisé ou non renseigné */}
                     {canViewFinancials && (
                       <td className="py-3 px-4 text-right font-mono text-neutral-500 tabular-nums">
-                        {item.costPrice.toLocaleString('fr-FR')} F
+                        {costPriceValue !== null ? (
+                          `${costPriceValue.toLocaleString('fr-FR')} F`
+                        ) : (
+                          <span className="font-sans text-[11px] text-neutral-400">
+                            Non renseigné
+                          </span>
+                        )}
                       </td>
                     )}
 
@@ -500,10 +601,29 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
                       {item.price.toLocaleString('fr-FR')} F
                     </td>
 
-                    {/* Marge brute masquée si non autorisé */}
+                    {/* Marge brute masquée si non autorisé ou prix d'achat non renseigné */}
                     {canViewFinancials && (
-                      <td className="py-3 px-4 text-right font-mono text-emerald-700 font-medium tabular-nums">
-                        +{margin.toLocaleString('fr-FR')} F ({marginPct}%)
+                      <td
+                        className={`py-3 px-4 text-right font-mono font-medium tabular-nums ${
+                          margin === null
+                            ? 'text-neutral-400'
+                            : margin < 0
+                            ? 'text-rose-600'
+                            : 'text-emerald-700'
+                        }`}
+                      >
+                        {margin !== null ? (
+                          `${margin >= 0 ? '+' : ''}${margin.toLocaleString('fr-FR')} F${
+                            marginPct !== null ? ` (${marginPct}%)` : ''
+                          }`
+                        ) : (
+                          <span
+                            className="font-sans text-[11px] text-neutral-400"
+                            title="Marge masquée car le prix d'achat n'est pas renseigné"
+                          >
+                            —
+                          </span>
+                        )}
                       </td>
                     )}
 
@@ -609,18 +729,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
             <div className="flex items-start justify-between gap-4 pb-4 border-b border-slate-100">
               <div className="flex items-center gap-3">
                 <img
-                  src={sizeModalItem.imageUrl}
+                  src={resolveProductImage(sizeModalItem.imageUrl)}
                   alt={sizeModalItem.name}
-                  className="w-14 h-14 rounded-xl object-cover border border-slate-200 shrink-0"
+                  onError={(e) => {
+                    e.currentTarget.src = DEFAULT_PRODUCT_IMAGE;
+                  }}
+                  className="w-14 h-14 rounded-xl object-cover border border-slate-200 shrink-0 bg-slate-100"
                 />
                 <div>
-                  <span className="text-[10px] font-mono font-bold text-slate-400 uppercase">
-                    {sizeModalItem.sku} · {sizeModalItem.category}
+                  <span className="text-[10px] font-mono font-bold text-slate-400">
+                    {sizeModalItem.sku} · {formatCategoryLabel(sizeModalItem.category, availableCategories)}
                   </span>
                   <h3 className="text-base font-bold text-slate-900 leading-tight">
                     {sizeModalItem.name}
                   </h3>
-                  <p className="text-xs font-bold text-blue-700 font-mono mt-0.5">
+                  <p className="text-xs font-bold text-blue-700 font-mono tabular-nums mt-0.5">
                     {sizeModalItem.price.toLocaleString('fr-FR')} FCFA
                   </p>
                 </div>
@@ -629,7 +752,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
               <button
                 type="button"
                 onClick={() => setSizeModalItem(null)}
-                className="w-8 h-8 rounded-full border border-slate-200 flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-100 cursor-pointer"
+                className="w-8 h-8 rounded-lg border border-slate-200 flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -637,106 +760,188 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
 
             {/* Content */}
             <div className="py-4 space-y-4 overflow-y-auto flex-1">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                    <Hash className="w-4 h-4 text-blue-600" />
-                    <span>Stocks par taille numérique (32, 36, 42...)</span>
-                  </h4>
-                  <p className="text-[11px] text-slate-500">
-                    Modifiez le nombre de pièces disponibles pour chaque taille.
-                  </p>
+              {sizeModalError && (
+                <div role="alert" className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+                  {sizeModalError}
+                </div>
+              )}
+
+              {/* Mode switch: Stock global vs Par tailles */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex items-center p-1 bg-slate-100 rounded-lg border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sumSizes = modalSizes.reduce(
+                        (s, sz) => s + Math.max(0, Number(modalSizeStock[sz]) || 0),
+                        0
+                      );
+                      if (sizeModalMode === 'sizes' && modalSizes.length > 0) {
+                        setModalSimpleStock(sumSizes);
+                      }
+                      setSizeModalMode('simple');
+                    }}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                      sizeModalMode === 'simple'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Stock global
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSizeModalMode('sizes')}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                      sizeModalMode === 'sizes'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Par tailles
+                  </button>
                 </div>
 
-                <div className="px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-200 text-blue-900 flex items-center gap-1.5">
+                <div className="text-xs font-mono tabular-nums font-bold text-slate-900 flex items-center gap-1.5">
                   <Boxes className="w-3.5 h-3.5 text-blue-700" />
-                  <span className="font-bold text-xs">
-                    {Object.values(modalSizeStock).reduce((a, b) => a + b, 0)} pcs total
+                  <span>
+                    {sizeModalMode === 'simple'
+                      ? `${modalSimpleStock} pcs`
+                      : `${modalSizes.reduce((s, sz) => s + (modalSizeStock[sz] ?? 0), 0)} pcs total`}
                   </span>
                 </div>
               </div>
 
-              {/* Sizes list */}
-              <div className="space-y-2">
-                {modalSizes.map((sz) => {
-                  const qty = modalSizeStock[sz] ?? 0;
-                  return (
-                    <div
-                      key={sz}
-                      className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 bg-slate-50/70"
+              {sizeModalMode === 'simple' ? (
+                <div className="p-4 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+                  <div>
+                    <p className="font-semibold text-slate-900 text-xs">
+                      Stock total disponible (sans tailles)
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      L&apos;article sera suivi en stock global sous le libellé « Unique ».
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setModalSimpleStock((v) => Math.max(0, v - 1))}
+                      className="w-8 h-8 rounded-lg border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
                     >
-                      <div className="flex items-center gap-2.5">
-                        <span className="w-8 h-8 rounded-lg bg-blue-600 text-white font-bold font-mono text-xs flex items-center justify-center shadow-2xs">
-                          {sz}
-                        </span>
-                        <div>
-                          <p className="font-bold text-slate-900 text-xs">Taille {sz}</p>
-                          <p className="text-[10px] text-slate-400 font-mono">
-                            {qty > 0 ? `${qty} en stock` : 'Rupture'}
-                          </p>
-                        </div>
-                      </div>
+                      −
+                    </button>
+                    <input
+                      type="number"
+                      min="0"
+                      value={modalSimpleStock}
+                      onChange={(e) => setModalSimpleStock(Math.max(0, parseInt(e.target.value, 10) || 0))}
+                      className="w-20 px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-center font-mono tabular-nums font-bold text-sm text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setModalSimpleStock((v) => v + 1)}
+                      className="w-8 h-8 rounded-lg border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <Hash className="w-4 h-4 text-blue-600" />
+                    <span>Répartition par taille</span>
+                  </div>
 
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleModalSizeQtyChange(sz, Math.max(0, qty - 1))}
-                          className="w-7 h-7 rounded-lg border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
-                        >
-                          -
-                        </button>
-                        <input
-                          type="number"
-                          min="0"
-                          value={qty}
-                          onChange={(e) => handleModalSizeQtyChange(sz, parseInt(e.target.value) || 0)}
-                          className="w-14 px-2 py-1 rounded-lg border border-slate-300 bg-white text-center font-mono font-bold text-xs text-slate-900"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleModalSizeQtyChange(sz, qty + 1)}
-                          className="w-7 h-7 rounded-lg border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
-                        >
-                          +
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleModalRemoveSize(sz)}
-                          className="w-7 h-7 rounded-lg text-rose-500 hover:bg-rose-50 flex items-center justify-center ml-1 cursor-pointer"
-                          title="Supprimer cette taille"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                  {/* Sizes list */}
+                  {modalSizes.length > 0 ? (
+                    <div className="space-y-2">
+                      {modalSizes.map((sz) => {
+                        const qty = modalSizeStock[sz] ?? 0;
+                        return (
+                          <div
+                            key={sz}
+                            className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 bg-slate-50/70"
+                          >
+                            <div className="flex items-center gap-2.5">
+                              <span className="w-8 h-8 rounded-lg bg-blue-600 text-white font-bold font-mono tabular-nums text-xs flex items-center justify-center shadow-2xs">
+                                {sz}
+                              </span>
+                              <div>
+                                <p className="font-bold text-slate-900 text-xs">Taille {sz}</p>
+                                <p className="text-[10px] text-slate-400 font-mono tabular-nums">
+                                  {qty > 0 ? `${qty} en stock` : 'Rupture'}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleModalSizeQtyChange(sz, Math.max(0, qty - 1))}
+                                className="w-7 h-7 rounded-lg border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                              >
+                                −
+                              </button>
+                              <input
+                                type="number"
+                                min="0"
+                                value={qty}
+                                onChange={(e) => handleModalSizeQtyChange(sz, parseInt(e.target.value, 10) || 0)}
+                                className="w-14 px-2 py-1 rounded-lg border border-slate-300 bg-white text-center font-mono tabular-nums font-bold text-xs text-slate-900"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleModalSizeQtyChange(sz, qty + 1)}
+                                className="w-7 h-7 rounded-lg border border-slate-300 bg-white font-bold text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                              >
+                                +
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleModalRemoveSize(sz)}
+                                className="w-7 h-7 rounded-lg text-rose-500 hover:bg-rose-50 flex items-center justify-center ml-1 cursor-pointer"
+                                title="Supprimer cette taille"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
-              </div>
+                  ) : (
+                    <p className="text-xs text-slate-500 py-2">
+                      Aucune taille configurée. Ajoutez une taille ci-dessous ou enregistrez pour rester en stock global.
+                    </p>
+                  )}
 
-              {/* Add size inline */}
-              <div className="pt-2 border-t border-slate-200 flex items-center gap-2">
-                <input
-                  type="text"
-                  value={newModalSize}
-                  onChange={(e) => setNewModalSize(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleModalAddSize();
-                    }
-                  }}
-                  placeholder="Nouvelle taille chiffrée (ex: 34, 44, 46...)"
-                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs flex-1 focus:ring-2 focus:ring-blue-600 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={handleModalAddSize}
-                  className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs flex items-center gap-1 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Ajouter</span>
-                </button>
-              </div>
+                  {/* Add size inline */}
+                  <div className="pt-2 border-t border-slate-200 flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={newModalSize}
+                      onChange={(e) => setNewModalSize(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleModalAddSize();
+                        }
+                      }}
+                      placeholder="Ajouter une taille (ex: 36, 38, M, L...)"
+                      className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs flex-1 focus:ring-2 focus:ring-blue-600 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleModalAddSize}
+                      className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Ajouter</span>
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Footer actions */}
@@ -812,20 +1017,22 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
             {/* Article summary */}
             <div className="mt-4 p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 flex items-center gap-3">
               <img
-                src={itemToDelete.imageUrl}
+                src={resolveProductImage(itemToDelete.imageUrl)}
                 alt={itemToDelete.name}
                 referrerPolicy="no-referrer"
                 onError={(e) => {
-                  e.currentTarget.src = '/src/assets/images/fashion_robe_soie_1792167170521.jpg';
+                  e.currentTarget.src = DEFAULT_PRODUCT_IMAGE;
                 }}
-                className="w-12 h-12 rounded-lg object-cover border border-slate-200 shrink-0"
+                className="w-12 h-12 rounded-lg object-cover border border-slate-200 shrink-0 bg-slate-100"
               />
               <div className="min-w-0 flex-1">
                 <p className="text-xs font-bold text-slate-900 truncate">{itemToDelete.name}</p>
                 <div className="flex items-center gap-2 text-[11px] text-slate-600 mt-0.5 font-mono tabular-nums">
                   <span>{itemToDelete.sku}</span>
                   <span aria-hidden="true">·</span>
-                  <span className="capitalize font-sans">{itemToDelete.category}</span>
+                  <span className="font-sans">
+                    {formatCategoryLabel(itemToDelete.category, availableCategories)}
+                  </span>
                   <span aria-hidden="true">·</span>
                   <span>{itemToDelete.price.toLocaleString('fr-FR')} F</span>
                 </div>

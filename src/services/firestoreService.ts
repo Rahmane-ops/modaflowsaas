@@ -4,6 +4,7 @@ import {
   setDoc, 
   updateDoc, 
   deleteDoc, 
+  deleteField,
   getDoc, 
   getDocs, 
   getDocFromServer,
@@ -29,7 +30,8 @@ import {
   PaymentSplit,
   OrderItem,
   StoreMember,
-  StoreInvitation
+  StoreInvitation,
+  StoreCategory
 } from '../types';
 
 const SUPER_ADMIN_EMAIL = 'abdourahmanebathily1@gmail.com';
@@ -561,6 +563,42 @@ export const subscribeToBoutiqueCashSessions = (
 };
 
 /**
+ * Real-time listener for custom product categories in active boutique
+ */
+export const subscribeToBoutiqueCategories = (
+  boutiqueId: string,
+  onUpdate: (categories: StoreCategory[]) => void,
+  onError?: (err: any) => void
+): Unsubscribe => {
+  if (!auth.currentUser || !boutiqueId) {
+    return () => {};
+  }
+  try {
+    const categoriesCol = collection(db, 'store_categories');
+    const q = query(categoriesCol, where('storeId', '==', boutiqueId));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list: StoreCategory[] = [];
+        snapshot.forEach((d) => {
+          list.push({ ...(d.data() as StoreCategory), id: d.id });
+        });
+        list.sort((a, b) => (a.label || '').localeCompare(b.label || '', 'fr', { sensitivity: 'base' }));
+        onUpdate(list);
+      },
+      (error) => {
+        if (!auth.currentUser) return;
+        console.error('Error in store categories listener:', error);
+        if (onError) onError(error);
+      }
+    );
+  } catch (err) {
+    console.error('Failed to subscribe to store categories:', err);
+    return () => {};
+  }
+};
+
+/**
  * Real-time listener for audit logs in active boutique
  */
 export const subscribeToBoutiqueAuditLogs = (
@@ -713,9 +751,42 @@ export const updateClothingItemInFirestore = async (id: string, updates: Partial
   if (!auth.currentUser) return;
   try {
     const docRef = doc(db, 'clothes', id);
-    await updateDoc(docRef, sanitizeForFirestore(updates));
+    const payload: Record<string, any> = sanitizeForFirestore(updates);
+    if ('sizeStock' in updates && updates.sizeStock === undefined) {
+      payload.sizeStock = deleteField();
+    }
+    if ('costPrice' in updates && updates.costPrice === undefined) {
+      payload.costPrice = deleteField();
+    }
+    await updateDoc(docRef, payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `clothes/${id}`);
+  }
+};
+
+/**
+ * Save a custom category scoped to a specific boutique
+ */
+export const saveStoreCategoryToFirestore = async (category: StoreCategory): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    const docRef = doc(db, 'store_categories', category.id);
+    await setDoc(docRef, sanitizeForFirestore(category), { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `store_categories/${category.id}`);
+  }
+};
+
+/**
+ * Delete a custom boutique category from Firestore
+ */
+export const deleteStoreCategoryFromFirestore = async (categoryId: string): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    const docRef = doc(db, 'store_categories', categoryId);
+    await deleteDoc(docRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `store_categories/${categoryId}`);
   }
 };
 
@@ -1194,7 +1265,7 @@ export const deleteBoutiqueFromFirestore = async (boutiqueId: string, ownerEmail
       } catch {}
     }
 
-    for (const colName of ['store_members', 'store_invitations']) {
+    for (const colName of ['store_members', 'store_invitations', 'store_categories']) {
       try {
         const colRef = collection(db, colName);
         const q = query(colRef, where('storeId', '==', boutiqueId));
