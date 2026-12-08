@@ -259,8 +259,38 @@ export interface Order {
   notes?: string;
   returnsHistory?: OrderReturn[];
   isModified?: boolean;
+  updatedAt?: string;
+  updatedBy?: string;
   cashSessionId?: string;
   boutiqueId?: string;
+}
+
+export interface OrderFullUpdatePayload {
+  clientName: string;
+  clientPhone: string;
+  isDelivery: boolean;
+  deliveryAddress: string;
+  deliveryDriverId?: string;
+  deliveryDriverName?: string;
+  items: OrderItem[];
+  subtotalAmount?: number;
+  discount?: OrderDiscount | null;
+  totalAmount: number;
+  paymentMethod: OrderPaymentMethod;
+  payments?: PaymentSplit[];
+  status: 'en_cours' | 'livre_paye';
+  notes?: string;
+  newReturns?: Array<{
+    clothingId: string;
+    clothingName: string;
+    size: string;
+    quantity: number;
+    unitPrice: number;
+    reason: string;
+    actionType: 'remboursement' | 'echange' | 'avoir';
+  }>;
+  refundPaymentMethod?: PaymentMethod;
+  modificationNote?: string;
 }
 
 export interface CashCountBreakdown {

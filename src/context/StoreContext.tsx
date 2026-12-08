@@ -15,6 +15,7 @@ import {
   ClothingItem,
   Order,
   OrderDiscount,
+  OrderFullUpdatePayload,
   OrderItem,
   OrderPaymentMethod,
   OrderReturn,
@@ -122,6 +123,9 @@ import {
   deleteClothingItemFromFirestore,
   executeOrderSaleTransaction,
   settleOrderInFirestore,
+  updateOrderWithReconciliationInFirestore,
+  deleteOrderPermanentlyInFirestore,
+  OrderStockDelta,
   saveClientToFirestore,
   deleteClientFromFirestore,
   saveTransactionToFirestore,
@@ -315,6 +319,10 @@ interface StoreContextType {
     customPaymentMethod?: OrderPaymentMethod,
     customPayments?: PaymentSplit[]
   ) => Promise<void>;
+  updateOrderFull: (
+    orderId: string,
+    payload: OrderFullUpdatePayload
+  ) => Promise<Order>;
   modifyOrder: (
     orderId: string,
     updatedItems: OrderItem[],
@@ -328,6 +336,10 @@ interface StoreContextType {
     }
   ) => Promise<Order | undefined>;
   cancelOrder: (orderId: string, reason?: string) => Promise<void>;
+  deleteOrderPermanently: (
+    orderId: string,
+    reason?: string
+  ) => Promise<{ restockedItems: number; deletedTransactions: number }>;
 
   // Clients & CRM
   clients: Client[];
@@ -2856,6 +2868,603 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } catch {}
   };
 
+  const resolveEffectiveBoutiqueAccess = (targetBoutiqueId: string) => {
+    const cleanEmail = (currentUser?.email || '').trim().toLowerCase();
+    const memberRecord = storeMembers.find(
+      (m) =>
+        m.storeId === targetBoutiqueId &&
+        (m.userId === currentUser.id || (m.email && m.email.trim().toLowerCase() === cleanEmail))
+    );
+    const effectiveRole = memberRecord ? memberRecord.role : currentUser.role;
+    const targetBoutique =
+      boutiques.find((b) => b.id === targetBoutiqueId) || currentBoutique;
+    const isOwnerOfBoutique = Boolean(
+      targetBoutique &&
+        (targetBoutique.ownerId === currentUser.id ||
+          (targetBoutique.ownerEmail &&
+            cleanEmail &&
+            targetBoutique.ownerEmail.trim().toLowerCase() === cleanEmail))
+    );
+    const isOwnerOrAdmin = Boolean(
+      isSuperAdmin ||
+        isOwnerOfBoutique ||
+        effectiveRole === 'owner' ||
+        effectiveRole === 'admin'
+    );
+    return { effectiveRole, isOwnerOfBoutique, isOwnerOrAdmin };
+  };
+
+  const computeLoyaltyTier = (totalSpent: number, ordersCount: number): 'vip' | 'fidele' | 'nouveau' => {
+    if (totalSpent >= 120000 || ordersCount >= 3) return 'vip';
+    if (totalSpent >= 50000) return 'fidele';
+    return 'nouveau';
+  };
+
+  const computeOrderStockDeltas = (
+    previousItems: OrderItem[],
+    nextItems: OrderItem[]
+  ): OrderStockDelta[] => {
+    const map = new Map<string, { totalQtyDelta: number; sizeDeltas: Record<string, number> }>();
+
+    const addEntry = (clothingId: string, size: string, delta: number) => {
+      if (!clothingId || delta === 0) return;
+      const key = size || 'Unique';
+      const entry = map.get(clothingId) || { totalQtyDelta: 0, sizeDeltas: {} };
+      entry.totalQtyDelta += delta;
+      entry.sizeDeltas[key] = (entry.sizeDeltas[key] || 0) + delta;
+      map.set(clothingId, entry);
+    };
+
+    for (const prev of previousItems) {
+      addEntry(prev.clothingId, prev.size || 'Unique', -Math.max(0, Number(prev.quantity) || 0));
+    }
+    for (const next of nextItems) {
+      addEntry(next.clothingId, next.size || 'Unique', Math.max(0, Number(next.quantity) || 0));
+    }
+
+    return Array.from(map.entries())
+      .map(([clothingId, entry]) => ({
+        clothingId,
+        totalQtyDelta: entry.totalQtyDelta,
+        sizeDeltas: entry.sizeDeltas,
+      }))
+      .filter(
+        (d) => d.totalQtyDelta !== 0 || Object.values(d.sizeDeltas).some((v) => v !== 0)
+      );
+  };
+
+  const applyLocalStockDeltas = (deltas: OrderStockDelta[], targetBoutiqueId: string) => {
+    if (deltas.length === 0) return;
+    const deltaMap = new Map(deltas.map((d) => [d.clothingId, d]));
+    setClothes((prev) => {
+      const updated = prev.map((c) => {
+        const d = deltaMap.get(c.id);
+        if (!d) return c;
+        const nextStock = Math.max(0, Number(c.stock || 0) - d.totalQtyDelta);
+        let nextSizeStock = c.sizeStock;
+        if (c.sizeStock && typeof c.sizeStock === 'object') {
+          const cloned = { ...c.sizeStock };
+          let touched = false;
+          for (const [sz, qtyDelta] of Object.entries(d.sizeDeltas)) {
+            if (qtyDelta !== 0 && typeof cloned[sz] === 'number') {
+              cloned[sz] = Math.max(0, cloned[sz] - qtyDelta);
+              touched = true;
+            }
+          }
+          if (touched) nextSizeStock = cloned;
+        }
+        return { ...c, stock: nextStock, sizeStock: nextSizeStock };
+      });
+      if (targetBoutiqueId) {
+        try {
+          localStorage.setItem(
+            `modaflow_custom_clothes_${targetBoutiqueId}`,
+            JSON.stringify(updated)
+          );
+        } catch {}
+      }
+      return updated;
+    });
+  };
+
+  const updateOrderFull = async (
+    orderId: string,
+    payload: OrderFullUpdatePayload
+  ): Promise<Order> => {
+    const targetOrder = orders.find((o) => o.id === orderId);
+    if (!targetOrder) {
+      throw new Error('Commande introuvable.');
+    }
+
+    const targetBoutiqueId =
+      targetOrder.boutiqueId ||
+      currentBoutique?.id ||
+      currentUser?.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '');
+
+    const { effectiveRole, isOwnerOrAdmin } = resolveEffectiveBoutiqueAccess(targetBoutiqueId);
+    const canEdit =
+      isOwnerOrAdmin || effectiveRole === 'manager' || hasPermission('sales.refund');
+
+    if (!canEdit) {
+      const errMsg = `PERMISSION_DENIED : Le rôle ${effectiveRole} n'a pas l'autorisation de modifier une vente.`;
+      console.warn('[RBAC Security]', errMsg);
+      throw new Error(errMsg);
+    }
+
+    const newReturnsInput = payload.newReturns || [];
+    const hasFormalRefund = newReturnsInput.some((r) => r.actionType === 'remboursement');
+    if (hasFormalRefund && !isOwnerOrAdmin && !hasPermission('sales.refund')) {
+      const errMsg = `PERMISSION_DENIED : Le rôle ${effectiveRole} n'a pas l'autorisation d'effectuer un remboursement (permission 'sales.refund' requise).`;
+      console.warn('[RBAC Security]', errMsg);
+      throw new Error(errMsg);
+    }
+
+    const cleanClientName = payload.clientName.trim();
+    if (!cleanClientName) {
+      throw new Error('Le nom du client est obligatoire.');
+    }
+    const cleanClientPhone = payload.clientPhone.trim();
+    const cleanDeliveryAddress = payload.isDelivery
+      ? payload.deliveryAddress.trim() || currentBoutique.city
+      : 'Retrait en boutique';
+
+    const sanitizedItems: OrderItem[] = payload.items
+      .map((it) => {
+        const qty = Math.max(0, Math.round(Number(it.quantity) || 0));
+        const unitPrice = Math.max(0, Math.round(Number(it.unitPrice) || 0));
+        return {
+          ...it,
+          size: it.size || 'Unique',
+          quantity: qty,
+          unitPrice,
+          subtotal: qty * unitPrice,
+        };
+      })
+      .filter((it) => it.quantity > 0);
+
+    if (sanitizedItems.length === 0) {
+      throw new Error(
+        'Une vente doit contenir au moins un article. Utilisez « Annuler » ou « Supprimer définitivement » pour retirer toute la vente.'
+      );
+    }
+
+    const computedSubtotal = sanitizedItems.reduce((sum, it) => sum + it.subtotal, 0);
+    let cleanDiscount: OrderDiscount | undefined;
+    if (payload.discount && payload.discount.amount > 0) {
+      const clampedAmount = Math.min(
+        computedSubtotal,
+        Math.max(0, Math.round(Number(payload.discount.amount) || 0))
+      );
+      if (clampedAmount > 0) {
+        cleanDiscount = {
+          ...payload.discount,
+          amount: clampedAmount,
+          reason: (payload.discount.reason || '').trim() || 'Remise modifiée',
+          authorizedBy: payload.discount.authorizedBy || currentUser.name,
+        };
+      }
+    }
+    const clearDiscount = Boolean(targetOrder.discount && !cleanDiscount);
+    const nextTotal = Math.max(0, computedSubtotal - (cleanDiscount?.amount || 0));
+
+    // Preserve 'annule' status if order was already cancelled (only metadata/notes edits apply safely)
+    const isCancelledOrder = targetOrder.status === 'annule';
+    const nextStatus: Order['status'] = isCancelledOrder ? 'annule' : payload.status;
+
+    // Require open cash register when transitioning en_cours -> livre_paye
+    if (targetOrder.status === 'en_cours' && nextStatus === 'livre_paye' && !activeCashSession) {
+      throw new Error(
+        "CAISSE_FERMEE : La caisse est fermée. Ouvrez la caisse du jour avant de passer cette vente en statut Soldé."
+      );
+    }
+
+    // Validate & normalize payment splits
+    const fallbackAtomic: PaymentMethod =
+      payload.paymentMethod !== 'mixte'
+        ? payload.paymentMethod
+        : payload.payments && payload.payments.length > 0
+        ? payload.payments[0].method
+        : targetOrder.paymentMethod !== 'mixte'
+        ? targetOrder.paymentMethod
+        : 'cash';
+
+    let normalizedSplits: PaymentSplit[] = [];
+    if (payload.payments && payload.payments.length > 0) {
+      normalizedSplits = normalizePaymentSplits(payload.payments);
+      const splitSum = normalizedSplits.reduce((acc, s) => acc + s.amount, 0);
+      if (nextTotal > 0 && splitSum !== nextTotal) {
+        throw new Error(
+          `Répartition de paiement invalide : total saisi (${splitSum.toLocaleString('fr-FR')} F) différent du nouveau total (${nextTotal.toLocaleString('fr-FR')} F).`
+        );
+      }
+    } else if (nextTotal > 0) {
+      normalizedSplits = [{ method: fallbackAtomic, amount: nextTotal }];
+    }
+
+    const resolvedPaymentMethod: OrderPaymentMethod = resolveOrderPaymentMethod(
+      normalizedSplits,
+      fallbackAtomic
+    );
+
+    // Compute & verify stock deltas (skipped for already-cancelled orders whose stock is already restored)
+    const stockDeltas: OrderStockDelta[] = isCancelledOrder
+      ? []
+      : computeOrderStockDeltas(targetOrder.items, sanitizedItems);
+
+    for (const delta of stockDeltas) {
+      const cloth = clothes.find((c) => c.id === delta.clothingId);
+      if (!cloth) continue;
+      if (delta.totalQtyDelta > 0 && cloth.stock < delta.totalQtyDelta) {
+        throw new Error(
+          `Stock insuffisant pour « ${cloth.name} » : ${cloth.stock} pièce(s) disponible(s), ${delta.totalQtyDelta} supplémentaire(s) demandée(s).`
+        );
+      }
+      if (cloth.sizeStock && typeof cloth.sizeStock === 'object') {
+        for (const [sz, qtyDelta] of Object.entries(delta.sizeDeltas)) {
+          if (qtyDelta > 0 && typeof cloth.sizeStock[sz] === 'number' && cloth.sizeStock[sz] < qtyDelta) {
+            throw new Error(
+              `Stock insuffisant pour « ${cloth.name} » (taille ${sz}) : ${cloth.sizeStock[sz]} disponible(s), ${qtyDelta} supplémentaire(s) demandée(s).`
+            );
+          }
+        }
+      }
+    }
+
+    const { dateTime: formattedDate, date: todayDate } = formatLocalDateTime(new Date());
+
+    // Build appended return history entries if any
+    const appendedReturns: OrderReturn[] = newReturnsInput.map((ret, idx) => ({
+      id: `RET-${Date.now()}-${idx + 1}`,
+      clothingId: ret.clothingId,
+      clothingName: ret.clothingName,
+      size: ret.size || 'Unique',
+      quantity: ret.quantity,
+      unitPrice: ret.unitPrice,
+      reason: ret.reason || 'Retour client',
+      date: formattedDate,
+      processedBy: currentUser.name,
+      actionType: ret.actionType,
+      refundAmount: ret.actionType === 'remboursement' ? ret.quantity * ret.unitPrice : 0,
+    }));
+
+    const nextReturnsHistory =
+      appendedReturns.length > 0
+        ? [...(targetOrder.returnsHistory || []), ...appendedReturns]
+        : targetOrder.returnsHistory;
+
+    const resolvedDriverId = payload.isDelivery ? payload.deliveryDriverId || '' : '';
+    const resolvedDriverName = payload.isDelivery
+      ? payload.deliveryDriverName ||
+        (resolvedDriverId
+          ? deliveryDrivers.find((d) => d.id === resolvedDriverId)?.name || ''
+          : '')
+      : '';
+
+    const nextCashSessionId =
+      targetOrder.status === 'en_cours' && nextStatus === 'livre_paye'
+        ? activeCashSession?.id || targetOrder.cashSessionId
+        : targetOrder.cashSessionId;
+
+    const updatedOrder: Order = {
+      ...targetOrder,
+      clientName: cleanClientName,
+      clientPhone: cleanClientPhone,
+      isDelivery: payload.isDelivery,
+      deliveryAddress: cleanDeliveryAddress,
+      deliveryDriverId: resolvedDriverId,
+      deliveryDriverName: resolvedDriverName,
+      items: sanitizedItems,
+      subtotalAmount: computedSubtotal,
+      ...(cleanDiscount ? { discount: cleanDiscount } : {}),
+      totalAmount: nextTotal,
+      paymentMethod: resolvedPaymentMethod,
+      payments: normalizedSplits,
+      paymentStatus: nextStatus === 'livre_paye' ? 'solde' : 'en_attente',
+      status: nextStatus,
+      deliveredAt:
+        nextStatus === 'livre_paye'
+          ? targetOrder.deliveredAt || formattedDate
+          : '',
+      notes: (payload.notes ?? targetOrder.notes ?? '').trim(),
+      ...(nextReturnsHistory && nextReturnsHistory.length > 0
+        ? { returnsHistory: nextReturnsHistory }
+        : {}),
+      isModified: true,
+      updatedAt: formattedDate,
+      updatedBy: currentUser.name,
+      ...(nextCashSessionId ? { cashSessionId: nextCashSessionId } : {}),
+      boutiqueId: targetBoutiqueId,
+    };
+    if (clearDiscount) {
+      delete updatedOrder.discount;
+    }
+
+    // Reconcile accounting transactions cleanly (strictly avoiding double-counting)
+    const linkedTrxs = transactions.filter(
+      (t) =>
+        t.orderId === orderId ||
+        (t.invoiceNumber === targetOrder.invoiceNumber &&
+          (!t.boutiqueId || t.boutiqueId === targetBoutiqueId))
+    );
+    const existingSaleTrxs = linkedTrxs.filter((t) => (t.type || 'vente') === 'vente');
+
+    const transactionIdsToDelete: string[] = [];
+    const transactionRecordsToWrite: Transaction[] = [];
+
+    const discountTag = cleanDiscount
+      ? ` [Remise: -${cleanDiscount.amount.toLocaleString('fr-FR')} F]`
+      : '';
+    const isSplit = normalizedSplits.length > 1;
+    const splitTag = isSplit
+      ? ` [Paiement mixte: ${formatPaymentSplitsSummary(normalizedSplits)}]`
+      : '';
+    const itemsSummary =
+      sanitizedItems.map((i) => `${i.quantity}x ${i.clothingName} (${i.size})`).join(', ') +
+      discountTag +
+      splitTag;
+
+    const buildSaleLegs = (timestamp: string, sessionId?: string): Transaction[] => {
+      const baseTs = Date.now();
+      return normalizedSplits.map((leg, idx) => ({
+        id: isSplit ? `TRX-${baseTs}-${idx + 1}` : `TRX-${baseTs}`,
+        orderId: updatedOrder.id,
+        invoiceNumber: updatedOrder.invoiceNumber,
+        amount: leg.amount,
+        paymentMethod: leg.method,
+        clientName: updatedOrder.clientName,
+        clientPhone: updatedOrder.clientPhone,
+        deliveryDriverName: updatedOrder.deliveryDriverName || '',
+        sellerName: updatedOrder.createdBySellerName,
+        timestamp,
+        itemsSummary,
+        type: 'vente',
+        ...(sessionId ? { cashSessionId: sessionId } : {}),
+        isSplitPart: isSplit,
+        boutiqueId: targetBoutiqueId,
+      }));
+    };
+
+    const previousSplits = getOrderPaymentSplits(targetOrder);
+    const splitsKey = (arr: PaymentSplit[]) =>
+      normalizePaymentSplits(arr)
+        .map((s) => `${s.method}:${s.amount}`)
+        .join('|');
+    const paymentLegsChanged = splitsKey(previousSplits) !== splitsKey(normalizedSplits);
+    const totalChanged = nextTotal !== targetOrder.totalAmount;
+
+    if (targetOrder.status === 'en_cours' && nextStatus === 'livre_paye') {
+      // Transition en_cours -> livre_paye: create fresh sale legs for current open cash session
+      transactionRecordsToWrite.push(...buildSaleLegs(formattedDate, activeCashSession?.id));
+    } else if (targetOrder.status === 'livre_paye' && nextStatus === 'en_cours') {
+      // Transition livre_paye -> en_cours: remove settled sale legs (owner/admin only per Firestore rules)
+      if (existingSaleTrxs.length > 0) {
+        if (!isOwnerOrAdmin) {
+          throw new Error(
+            'PERMISSION_DENIED : Seuls le Propriétaire ou un Administrateur peuvent repasser une vente soldée en attente (suppression des écritures comptables).'
+          );
+        }
+        transactionIdsToDelete.push(...existingSaleTrxs.map((t) => t.id));
+      }
+    } else if (targetOrder.status === 'livre_paye' && nextStatus === 'livre_paye') {
+      const formalRefundAmount = Math.max(0, targetOrder.totalAmount - nextTotal);
+      const originalSingleOrSplitMethods = previousSplits.map((s) => s.method).join(',');
+      const nextMethods = normalizedSplits.map((s) => s.method).join(',');
+      const methodsSwitched = originalSingleOrSplitMethods !== nextMethods;
+
+      if (hasFormalRefund && formalRefundAmount > 0 && !methodsSwitched) {
+        // Keep original sale leg(s) intact and post a single dedicated 'remboursement' entry (no double deduction)
+        const refundMethod: PaymentMethod =
+          payload.refundPaymentMethod || fallbackAtomic;
+        transactionRecordsToWrite.push({
+          id: `TRX-REF-${Date.now()}`,
+          orderId: updatedOrder.id,
+          invoiceNumber: updatedOrder.invoiceNumber,
+          amount: formalRefundAmount,
+          paymentMethod: refundMethod,
+          clientName: updatedOrder.clientName,
+          clientPhone: updatedOrder.clientPhone,
+          sellerName: currentUser.name,
+          timestamp: formattedDate,
+          itemsSummary: `[Remboursement retour] ${newReturnsInput
+            .map((r) => `${r.quantity}x ${r.clothingName} (${r.size})`)
+            .join(', ')}`,
+          type: 'remboursement',
+          ...(activeCashSession?.id || targetOrder.cashSessionId
+            ? { cashSessionId: activeCashSession?.id || targetOrder.cashSessionId }
+            : {}),
+          boutiqueId: targetBoutiqueId,
+        });
+      } else if (paymentLegsChanged || totalChanged) {
+        // Rewrite settled sale legs preserving original timestamp & cashSessionId
+        if (existingSaleTrxs.length > 0 && !isOwnerOrAdmin) {
+          throw new Error(
+            'PERMISSION_DENIED : Seuls le Propriétaire ou un Administrateur peuvent modifier le montant ou le mode de paiement d’une vente déjà soldée.'
+          );
+        }
+        const preservedTs =
+          existingSaleTrxs[0]?.timestamp ||
+          targetOrder.deliveredAt ||
+          targetOrder.createdAt ||
+          formattedDate;
+        const preservedSessionId =
+          existingSaleTrxs[0]?.cashSessionId || targetOrder.cashSessionId;
+        transactionIdsToDelete.push(...existingSaleTrxs.map((t) => t.id));
+        transactionRecordsToWrite.push(...buildSaleLegs(preservedTs, preservedSessionId));
+      } else if (
+        existingSaleTrxs.length > 0 &&
+        (isOwnerOrAdmin || effectiveRole === 'accountant') &&
+        (targetOrder.clientName !== updatedOrder.clientName ||
+          targetOrder.clientPhone !== updatedOrder.clientPhone ||
+          targetOrder.deliveryDriverName !== updatedOrder.deliveryDriverName)
+      ) {
+        // Metadata-only refresh on existing sale legs (same IDs -> update, no delete)
+        for (const leg of existingSaleTrxs) {
+          transactionRecordsToWrite.push({
+            ...leg,
+            clientName: updatedOrder.clientName,
+            clientPhone: updatedOrder.clientPhone,
+            deliveryDriverName: updatedOrder.deliveryDriverName || '',
+            itemsSummary,
+          });
+        }
+      }
+    }
+
+    // Reconcile Client CRM stats (when order is not cancelled)
+    const clientRecordsToSave: Client[] = [];
+    if (!isCancelledOrder) {
+      const normalizePhone = (p: string) => (p || '').trim().replace(/\s+/g, '');
+      const oldPhone = normalizePhone(targetOrder.clientPhone);
+      const newPhone = normalizePhone(cleanClientPhone);
+
+      const oldClient = clients.find(
+        (c) =>
+          (oldPhone && normalizePhone(c.phone) === oldPhone) ||
+          c.name.trim().toLowerCase() === targetOrder.clientName.trim().toLowerCase()
+      );
+      const newClient = clients.find(
+        (c) =>
+          (newPhone && normalizePhone(c.phone) === newPhone) ||
+          c.name.trim().toLowerCase() === cleanClientName.toLowerCase()
+      );
+
+      if (oldClient && (!newClient || newClient.id === oldClient.id)) {
+        const diff = nextTotal - targetOrder.totalAmount;
+        const pointsDiff = Math.floor(nextTotal / 1000) - Math.floor(targetOrder.totalAmount / 1000);
+        if (
+          diff !== 0 ||
+          oldClient.name !== cleanClientName ||
+          (payload.isDelivery && cleanDeliveryAddress && oldClient.address !== cleanDeliveryAddress)
+        ) {
+          const nextSpent = Math.max(0, oldClient.totalSpent + diff);
+          const nextPts = Math.max(0, oldClient.loyaltyPoints + pointsDiff);
+          clientRecordsToSave.push({
+            ...oldClient,
+            name: cleanClientName,
+            phone: cleanClientPhone || oldClient.phone,
+            address: payload.isDelivery ? cleanDeliveryAddress : oldClient.address,
+            totalSpent: nextSpent,
+            loyaltyPoints: nextPts,
+            loyaltyTier: computeLoyaltyTier(nextSpent, oldClient.ordersCount),
+            boutiqueId: targetBoutiqueId,
+          });
+        }
+      } else {
+        if (oldClient) {
+          const prevSpent = Math.max(0, oldClient.totalSpent - targetOrder.totalAmount);
+          const prevCount = Math.max(0, oldClient.ordersCount - 1);
+          const prevPts = Math.max(
+            0,
+            oldClient.loyaltyPoints - Math.floor(targetOrder.totalAmount / 1000)
+          );
+          clientRecordsToSave.push({
+            ...oldClient,
+            totalSpent: prevSpent,
+            ordersCount: prevCount,
+            loyaltyPoints: prevPts,
+            loyaltyTier: computeLoyaltyTier(prevSpent, prevCount),
+            boutiqueId: targetBoutiqueId,
+          });
+        }
+        if (newClient) {
+          const addedSpent = Math.max(0, newClient.totalSpent + nextTotal);
+          const addedCount = newClient.ordersCount + 1;
+          const addedPts = newClient.loyaltyPoints + Math.floor(nextTotal / 1000);
+          clientRecordsToSave.push({
+            ...newClient,
+            totalSpent: addedSpent,
+            ordersCount: addedCount,
+            loyaltyPoints: addedPts,
+            loyaltyTier: computeLoyaltyTier(addedSpent, addedCount),
+            lastOrderDate: todayDate,
+            boutiqueId: targetBoutiqueId,
+          });
+        }
+      }
+    }
+
+    // Persist atomically to Firestore FIRST when authenticated so failures leave state clean
+    if (firebaseUser) {
+      await updateOrderWithReconciliationInFirestore({
+        order: updatedOrder,
+        clearDiscount,
+        boutiqueId: targetBoutiqueId,
+        stockDeltas,
+        transactionIdsToDelete,
+        transactionRecordsToWrite,
+        clientRecordsToSave,
+      });
+    }
+
+    // Update local React state synchronously after persistence succeeds
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
+    applyLocalStockDeltas(stockDeltas, targetBoutiqueId);
+
+    if (transactionIdsToDelete.length > 0 || transactionRecordsToWrite.length > 0) {
+      const delSet = new Set(transactionIdsToDelete);
+      const writeMap = new Map(transactionRecordsToWrite.map((t) => [t.id, t]));
+      setTransactions((prev) => {
+        const remaining = prev
+          .filter((t) => !delSet.has(t.id))
+          .map((t) => (writeMap.has(t.id) ? writeMap.get(t.id)! : t));
+        const existingIds = new Set(remaining.map((t) => t.id));
+        const brandNew = transactionRecordsToWrite.filter((t) => !existingIds.has(t.id));
+        return [...brandNew, ...remaining];
+      });
+    }
+
+    if (clientRecordsToSave.length > 0) {
+      const updatedMap = new Map(clientRecordsToSave.map((c) => [c.id, c]));
+      setClients((prev) => prev.map((c) => (updatedMap.has(c.id) ? updatedMap.get(c.id)! : c)));
+    }
+
+    if (activeInvoiceOrder?.id === orderId) {
+      setActiveInvoiceOrder(updatedOrder);
+    }
+
+    // Audit log
+    const diffSummaryParts: string[] = [];
+    if (targetOrder.clientName !== updatedOrder.clientName) {
+      diffSummaryParts.push(`client: ${targetOrder.clientName} → ${updatedOrder.clientName}`);
+    }
+    if (targetOrder.totalAmount !== updatedOrder.totalAmount) {
+      diffSummaryParts.push(
+        `total: ${targetOrder.totalAmount.toLocaleString('fr-FR')} F → ${updatedOrder.totalAmount.toLocaleString('fr-FR')} F`
+      );
+    }
+    if (paymentLegsChanged) {
+      diffSummaryParts.push(`paiement: ${updatedOrder.paymentMethod}`);
+    }
+    if (targetOrder.status !== updatedOrder.status) {
+      diffSummaryParts.push(`statut: ${targetOrder.status} → ${updatedOrder.status}`);
+    }
+    if (appendedReturns.length > 0) {
+      diffSummaryParts.push(`${appendedReturns.length} retour(s) enregistré(s)`);
+    }
+    if (payload.modificationNote?.trim()) {
+      diffSummaryParts.push(`note: ${payload.modificationNote.trim()}`);
+    }
+
+    const log: AuditLog = {
+      id: `log-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: formattedDate,
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Modification de vente',
+      details: `Facture ${updatedOrder.invoiceNumber} modifiée${
+        diffSummaryParts.length > 0 ? ` (${diffSummaryParts.join(' · ')})` : ''
+      }.`,
+      boutiqueId: targetBoutiqueId,
+    };
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+    saveAuditLogToFirestore(log).catch((e) =>
+      console.warn('⚡ [Audit Log] Note enregistrement modification vente:', e)
+    );
+
+    return updatedOrder;
+  };
+
   const modifyOrder = async (
     orderId: string,
     updatedItems: OrderItem[],
@@ -2868,28 +3477,53 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       notes?: string;
     }
   ): Promise<Order | undefined> => {
-    // Si l'action inclut un remboursement, exiger formellement 'sales.refund'
-    if (returnAction && returnAction.actionType === 'remboursement') {
-      if (!hasPermission('sales.refund')) {
-        const errMsg = `PERMISSION_DENIED : Le rôle ${currentUser.role} n'a pas l'autorisation d'effectuer un remboursement (permission 'sales.refund' requise).`;
-        console.warn('[RBAC Security]', errMsg);
-        throw new Error(errMsg);
-      }
-    }
-
     const targetOrder = orders.find((o) => o.id === orderId);
     if (!targetOrder) return undefined;
 
-    const newTotal = updatedItems.reduce((sum, i) => sum + i.subtotal, 0);
-    const updatedOrder: Order = {
-      ...targetOrder,
-      items: updatedItems,
-      totalAmount: newTotal,
-      isModified: true,
-    };
+    const newSubtotal = updatedItems.reduce((sum, i) => sum + i.subtotal, 0);
+    const discountAmount = targetOrder.discount
+      ? Math.min(newSubtotal, targetOrder.discount.amount)
+      : 0;
+    const newTotal = Math.max(0, newSubtotal - discountAmount);
 
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
-    return updatedOrder;
+    const mappedReturns = (returnAction?.returnedItems || []).map((r) => ({
+      clothingId: r.clothingId,
+      clothingName: r.clothingName,
+      size: r.size || 'Unique',
+      quantity: r.quantity,
+      unitPrice: r.unitPrice,
+      reason: r.reason || returnAction?.reason || 'Retour client',
+      actionType: (r.actionType === 'echange' || r.actionType === 'avoir'
+        ? r.actionType
+        : returnAction?.actionType || 'remboursement') as 'remboursement' | 'echange' | 'avoir',
+    }));
+
+    const baseMethod: PaymentMethod =
+      targetOrder.paymentMethod !== 'mixte'
+        ? targetOrder.paymentMethod
+        : targetOrder.payments?.[0]?.method || 'cash';
+
+    return updateOrderFull(orderId, {
+      clientName: targetOrder.clientName,
+      clientPhone: targetOrder.clientPhone,
+      isDelivery: targetOrder.isDelivery,
+      deliveryAddress: targetOrder.deliveryAddress,
+      deliveryDriverId: targetOrder.deliveryDriverId,
+      deliveryDriverName: targetOrder.deliveryDriverName,
+      items: updatedItems,
+      subtotalAmount: newSubtotal,
+      discount: targetOrder.discount
+        ? { ...targetOrder.discount, amount: discountAmount }
+        : null,
+      totalAmount: newTotal,
+      paymentMethod: baseMethod,
+      payments: newTotal > 0 ? [{ method: baseMethod, amount: newTotal }] : [],
+      status: targetOrder.status === 'livre_paye' ? 'livre_paye' : 'en_cours',
+      notes: targetOrder.notes,
+      newReturns: mappedReturns,
+      refundPaymentMethod: returnAction?.refundPaymentMethod || baseMethod,
+      modificationNote: returnAction?.notes,
+    });
   };
 
   const cancelOrder = async (orderId: string, reason?: string) => {
@@ -2901,16 +3535,187 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const target = orders.find((o) => o.id === orderId);
-    if (!target) return;
+    if (!target || target.status === 'annule') return;
 
-    // Restock items
-    for (const item of target.items) {
-      await adjustStock(item.clothingId, item.quantity);
+    const targetBoutiqueId =
+      target.boutiqueId ||
+      currentBoutique?.id ||
+      currentUser?.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '');
+
+    const { dateTime: formattedDate } = formatLocalDateTime(new Date());
+    const restockDeltas = computeOrderStockDeltas(target.items, []);
+
+    const cancelledOrder: Order = {
+      ...target,
+      status: 'annule',
+      paymentStatus: 'en_attente',
+      notes: reason
+        ? target.notes
+          ? `${target.notes} · [Annulée: ${reason}]`
+          : `[Annulée: ${reason}]`
+        : target.notes,
+      updatedAt: formattedDate,
+      updatedBy: currentUser.name,
+      boutiqueId: targetBoutiqueId,
+    };
+
+    if (firebaseUser) {
+      await updateOrderWithReconciliationInFirestore({
+        order: cancelledOrder,
+        boutiqueId: targetBoutiqueId,
+        stockDeltas: restockDeltas,
+        transactionIdsToDelete: [],
+        transactionRecordsToWrite: [],
+      });
     }
 
-    setOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? { ...o, status: 'annule' as const } : o))
+    applyLocalStockDeltas(restockDeltas, targetBoutiqueId);
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? cancelledOrder : o)));
+    if (activeInvoiceOrder?.id === orderId) {
+      setActiveInvoiceOrder(cancelledOrder);
+    }
+
+    const totalPieces = target.items.reduce((sum, i) => sum + i.quantity, 0);
+    const log: AuditLog = {
+      id: `log-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: formattedDate,
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Annulation de vente',
+      details: `Facture ${target.invoiceNumber} (${target.clientName}, ${target.totalAmount.toLocaleString('fr-FR')} F) annulée · ${totalPieces} pièce(s) remise(s) en stock.${reason ? ` Motif : ${reason}` : ''}`,
+      boutiqueId: targetBoutiqueId,
+    };
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+    saveAuditLogToFirestore(log).catch((e) =>
+      console.warn('⚡ [Audit Log] Note enregistrement annulation vente:', e)
     );
+  };
+
+  const deleteOrderPermanently = async (
+    orderId: string,
+    reason?: string
+  ): Promise<{ restockedItems: number; deletedTransactions: number }> => {
+    const target = orders.find((o) => o.id === orderId);
+    if (!target) {
+      throw new Error('Vente introuvable ou déjà supprimée.');
+    }
+
+    const targetBoutiqueId =
+      target.boutiqueId ||
+      currentBoutique?.id ||
+      currentUser?.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '');
+
+    // RBAC strict : Propriétaire et Administrateur uniquement (+ SuperAdmin)
+    const { effectiveRole, isOwnerOrAdmin } = resolveEffectiveBoutiqueAccess(targetBoutiqueId);
+    if (!isOwnerOrAdmin) {
+      const errMsg = `PERMISSION_DENIED : Le rôle ${effectiveRole} n'a pas l'autorisation de supprimer définitivement une vente (réservé au Propriétaire et à l'Administrateur).`;
+      console.warn('[RBAC Security]', errMsg);
+      throw new Error(errMsg);
+    }
+
+    // Garde anti double-réintégration : si déjà annulée, le stock a déjà été remis
+    const shouldRestock = target.status !== 'annule';
+    const restockedItems = shouldRestock
+      ? target.items.reduce((sum, i) => sum + Math.max(0, Number(i.quantity) || 0), 0)
+      : 0;
+
+    // Transactions comptables liées à cette vente
+    const linkedTrxs = transactions.filter(
+      (t) =>
+        t.orderId === orderId ||
+        (t.invoiceNumber === target.invoiceNumber &&
+          (!t.boutiqueId || t.boutiqueId === targetBoutiqueId))
+    );
+    const localLinkedIds = linkedTrxs.map((t) => t.id);
+
+    // Mise à jour éventuelle des compteurs CRM client
+    let updatedClientRecord: Client | undefined;
+    if (target.status !== 'annule') {
+      const cleanPhone = (target.clientPhone || '').trim().replace(/\s+/g, '');
+      const matchingClient = clients.find(
+        (c) =>
+          (cleanPhone && (c.phone || '').trim().replace(/\s+/g, '') === cleanPhone) ||
+          c.name.trim().toLowerCase() === target.clientName.trim().toLowerCase()
+      );
+      if (matchingClient) {
+        const nextTotalSpent = Math.max(0, matchingClient.totalSpent - target.totalAmount);
+        const nextOrdersCount = Math.max(0, matchingClient.ordersCount - 1);
+        const nextPoints = Math.max(
+          0,
+          matchingClient.loyaltyPoints - Math.floor(target.totalAmount / 1000)
+        );
+        updatedClientRecord = {
+          ...matchingClient,
+          totalSpent: nextTotalSpent,
+          ordersCount: nextOrdersCount,
+          loyaltyPoints: nextPoints,
+          loyaltyTier: computeLoyaltyTier(nextTotalSpent, nextOrdersCount),
+          boutiqueId: targetBoutiqueId,
+        };
+      }
+    }
+
+    // 1. Suppression atomique Cloud Firestore PRIORITAIRE (ne pas muter l'UI si rejet serveur)
+    let deletedTrxIds = localLinkedIds;
+    if (firebaseUser) {
+      const res = await deleteOrderPermanentlyInFirestore({
+        order: target,
+        boutiqueId: targetBoutiqueId,
+        linkedTransactionIds: localLinkedIds,
+        shouldRestock,
+        updatedClientRecord,
+      });
+      deletedTrxIds = res.deletedTransactionIds;
+    }
+
+    // 2. Mise à jour locale de l'état après confirmation Firestore
+    setOrders((prev) => prev.filter((o) => o.id !== orderId));
+
+    if (deletedTrxIds.length > 0) {
+      const delSet = new Set(deletedTrxIds);
+      setTransactions((prev) => prev.filter((t) => !delSet.has(t.id)));
+    }
+
+    if (shouldRestock) {
+      const restockDeltas = computeOrderStockDeltas(target.items, []);
+      applyLocalStockDeltas(restockDeltas, targetBoutiqueId);
+    }
+
+    if (updatedClientRecord) {
+      setClients((prev) =>
+        prev.map((c) => (c.id === updatedClientRecord!.id ? updatedClientRecord! : c))
+      );
+    }
+
+    if (activeInvoiceOrder?.id === orderId) {
+      setActiveInvoiceOrder(null);
+    }
+
+    // 3. Journalisation obligatoire dans le journal d'audit
+    const { dateTime: formattedDate } = formatLocalDateTime(new Date());
+    const cleanReason = (reason || '').trim();
+    const log: AuditLog = {
+      id: `log-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: formattedDate,
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Suppression définitive de vente',
+      details: `Facture ${target.invoiceNumber} (${target.clientName}, ${target.totalAmount.toLocaleString('fr-FR')} F) supprimée définitivement · ${
+        shouldRestock ? `${restockedItems} pièce(s) remise(s) en stock` : 'stock déjà réintégré (annulée)'
+      } · ${deletedTrxIds.length} transaction(s) supprimée(s).${cleanReason ? ` Motif : ${cleanReason}` : ''}`,
+      boutiqueId: targetBoutiqueId,
+    };
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+    saveAuditLogToFirestore(log).catch((e) =>
+      console.warn('⚡ [Audit Log] Note enregistrement suppression définitive vente:', e)
+    );
+
+    return {
+      restockedItems,
+      deletedTransactions: deletedTrxIds.length,
+    };
   };
 
   // --------------------------------------------------------------------------
@@ -4562,8 +5367,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         orders,
         createOrder,
         markOrderDeliveredAndPaid,
+        updateOrderFull,
         modifyOrder,
         cancelOrder,
+        deleteOrderPermanently,
         clients,
         addClient,
         updateClient,

@@ -71,6 +71,8 @@
         "createdBySellerName": { "type": "string", "maxLength": 120 },
         "notes": { "type": "string", "maxLength": 500 },
         "isModified": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 50 },
+        "updatedBy": { "type": "string", "maxLength": 120 },
         "returnsHistory": { "type": "array" },
         "boutiqueId": { "type": "string", "maxLength": 128 }
       },

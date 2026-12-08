@@ -177,7 +177,7 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(orderId) && (
           isSuperAdmin() ||
           isBoutiqueOwner(boutiqueId) ||
-          (isTenantMember(boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
+          (isTenantMember(boutiqueId) && callerRole() in ['owner', 'admin'])
         );
       }
 
@@ -253,7 +253,7 @@ service cloud.firestore {
         isSuperAdmin() ||
         ('boutiqueId' in existing() && (
           isBoutiqueOwner(existing().boutiqueId) ||
-          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
+          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin'])
         ))
       );
     }

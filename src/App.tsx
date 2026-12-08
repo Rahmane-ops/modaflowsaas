@@ -377,11 +377,14 @@ const AppContent: React.FC = () => {
         onClose={() => setActiveInvoiceOrder(null)}
       />
 
-      {/* Modal: Edit Order / Product Return & Stock Restocking */}
+      {/* Modal: Edit Order / Full Sale Edit, Returns & Stock Reconciliation */}
       <EditOrderModal
         order={editingOrder}
         onClose={() => setEditingOrder(null)}
-        onOrderUpdated={(updated) => setActiveInvoiceOrder(updated)}
+        onOrderUpdated={() => {
+          setEditingOrder(null);
+        }}
+        onRequestOpenCashRegister={() => setIsOpenCashModalOpen(true)}
       />
 
       {/* Modal: New Clothing Product */}

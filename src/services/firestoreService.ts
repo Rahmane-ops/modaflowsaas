@@ -968,6 +968,274 @@ export const settleOrderInFirestore = async (params: {
 };
 
 /**
+ * Direct partial update of an Order document in Firestore (used for cancellation & metadata updates).
+ */
+export const updateOrderInFirestore = async (
+  orderId: string,
+  updates: Partial<Order>,
+  fieldsToClear?: Array<'discount' | 'deliveryDriverId' | 'deliveryDriverName'>
+): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    const orderRef = doc(db, 'orders', orderId);
+    const payload: Record<string, any> = sanitizeForFirestore(updates);
+    if (fieldsToClear && fieldsToClear.length > 0) {
+      for (const field of fieldsToClear) {
+        payload[field] = deleteField();
+      }
+    }
+    await setDoc(orderRef, payload, { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `orders/${orderId}`);
+  }
+};
+
+export interface OrderStockDelta {
+  clothingId: string;
+  /** Positive = consume additional stock; Negative = restore stock back to boutique */
+  totalQtyDelta: number;
+  /** Per-size deltas (same sign convention: positive = consume, negative = restore) */
+  sizeDeltas: Record<string, number>;
+}
+
+/**
+ * Atomically persist a full Order modification along with stock deltas, accounting transaction
+ * reconciliation, and optional client CRM record updates.
+ * Note: Safely skips deleted clothing documents when applying stock deltas.
+ */
+export const updateOrderWithReconciliationInFirestore = async (params: {
+  order: Order;
+  clearDiscount?: boolean;
+  boutiqueId: string;
+  stockDeltas: OrderStockDelta[];
+  transactionIdsToDelete: string[];
+  transactionRecordsToWrite: Transaction[];
+  clientRecordsToSave?: Client[];
+}): Promise<void> => {
+  if (!auth.currentUser) return;
+  const {
+    order,
+    clearDiscount,
+    boutiqueId,
+    stockDeltas,
+    transactionIdsToDelete,
+    transactionRecordsToWrite,
+    clientRecordsToSave = [],
+  } = params;
+
+  try {
+    // 1. Pre-read existing clothing docs so we safely compute exact stock & skip deleted items
+    const clothUpdates: Array<{
+      ref: ReturnType<typeof doc>;
+      nextStock: number;
+      nextSizeStock?: Record<string, number>;
+    }> = [];
+
+    for (const delta of stockDeltas) {
+      if (
+        delta.totalQtyDelta === 0 &&
+        Object.values(delta.sizeDeltas).every((v) => v === 0)
+      ) {
+        continue;
+      }
+      const clothRef = doc(db, 'clothes', delta.clothingId);
+      const clothSnap = await getDoc(clothRef);
+      if (!clothSnap.exists()) continue;
+
+      const data = clothSnap.data() as Record<string, any>;
+      const currentStock = Number(data.stock || 0);
+      const nextStock = Math.max(0, currentStock - delta.totalQtyDelta);
+
+      let nextSizeStock: Record<string, number> | undefined;
+      if (data.sizeStock && typeof data.sizeStock === 'object') {
+        const updatedSizes: Record<string, number> = { ...data.sizeStock };
+        let touched = false;
+        for (const [sz, qtyDelta] of Object.entries(delta.sizeDeltas)) {
+          if (qtyDelta !== 0 && typeof updatedSizes[sz] === 'number') {
+            updatedSizes[sz] = Math.max(0, updatedSizes[sz] - qtyDelta);
+            touched = true;
+          }
+        }
+        if (touched) {
+          nextSizeStock = updatedSizes;
+        }
+      }
+
+      clothUpdates.push({ ref: clothRef, nextStock, nextSizeStock });
+    }
+
+    // 2. Single atomic WriteBatch for order + clothes + transactions + clients
+    const batch = writeBatch(db);
+
+    const orderRef = doc(db, 'orders', order.id);
+    const orderPayload: Record<string, any> = sanitizeForFirestore({
+      ...order,
+      ...(boutiqueId ? { boutiqueId } : {}),
+    });
+    if (clearDiscount) {
+      orderPayload.discount = deleteField();
+    }
+    batch.set(orderRef, orderPayload, { merge: true });
+
+    for (const cu of clothUpdates) {
+      if (cu.nextSizeStock) {
+        batch.update(cu.ref, { stock: cu.nextStock, sizeStock: cu.nextSizeStock });
+      } else {
+        batch.update(cu.ref, { stock: cu.nextStock });
+      }
+    }
+
+    const uniqueDeleteIds = Array.from(new Set(transactionIdsToDelete.filter(Boolean)));
+    for (const trxId of uniqueDeleteIds) {
+      batch.delete(doc(db, 'transactions', trxId));
+    }
+
+    for (const trx of transactionRecordsToWrite) {
+      const trxRef = doc(db, 'transactions', trx.id);
+      batch.set(
+        trxRef,
+        sanitizeForFirestore({
+          ...trx,
+          ...(boutiqueId ? { boutiqueId } : {}),
+        })
+      );
+    }
+
+    for (const clientRec of clientRecordsToSave) {
+      const clientRef = doc(db, 'clients', clientRec.id);
+      batch.set(
+        clientRef,
+        sanitizeForFirestore({
+          ...clientRec,
+          ...(boutiqueId ? { boutiqueId } : {}),
+        }),
+        { merge: true }
+      );
+    }
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+  }
+};
+
+/**
+ * Permanently delete an order and all its linked accounting transactions in Cloud Firestore,
+ * restoring boutique stock (when shouldRestock is true) and updating client CRM stats.
+ */
+export const deleteOrderPermanentlyInFirestore = async (params: {
+  order: Order;
+  boutiqueId: string;
+  linkedTransactionIds: string[];
+  shouldRestock: boolean;
+  updatedClientRecord?: Client;
+}): Promise<{ deletedTransactionIds: string[] }> => {
+  if (!auth.currentUser) {
+    return { deletedTransactionIds: Array.from(new Set(params.linkedTransactionIds)) };
+  }
+
+  const { order, boutiqueId, linkedTransactionIds, shouldRestock, updatedClientRecord } = params;
+
+  try {
+    // 1. Collect all linked transaction IDs (local + server query fallback so no leg is orphaned)
+    const trxIdsSet = new Set<string>(linkedTransactionIds.filter(Boolean));
+    if (boutiqueId) {
+      try {
+        const trxQuery = query(
+          collection(db, 'transactions'),
+          where('boutiqueId', '==', boutiqueId),
+          where('orderId', '==', order.id)
+        );
+        const trxSnaps = await getDocs(trxQuery);
+        trxSnaps.forEach((snap) => trxIdsSet.add(snap.id));
+      } catch (qErr) {
+        console.warn('⚡ [Delete Order] Note requête transactions liées:', qErr);
+      }
+    }
+
+    // 2. Pre-read clothes documents to restore stock safely (skip deleted items)
+    const restockUpdates: Array<{
+      ref: ReturnType<typeof doc>;
+      nextStock: number;
+      nextSizeStock?: Record<string, number>;
+    }> = [];
+
+    if (shouldRestock && order.items.length > 0) {
+      const grouped = new Map<string, { total: number; sizes: Record<string, number> }>();
+      for (const item of order.items) {
+        const qty = Math.max(0, Number(item.quantity) || 0);
+        if (!item.clothingId || qty === 0) continue;
+        const entry = grouped.get(item.clothingId) || { total: 0, sizes: {} };
+        entry.total += qty;
+        const sz = item.size || 'Unique';
+        entry.sizes[sz] = (entry.sizes[sz] || 0) + qty;
+        grouped.set(item.clothingId, entry);
+      }
+
+      for (const [clothingId, entry] of grouped.entries()) {
+        const clothRef = doc(db, 'clothes', clothingId);
+        const clothSnap = await getDoc(clothRef);
+        if (!clothSnap.exists()) continue;
+
+        const data = clothSnap.data() as Record<string, any>;
+        const nextStock = Math.max(0, Number(data.stock || 0) + entry.total);
+
+        let nextSizeStock: Record<string, number> | undefined;
+        if (data.sizeStock && typeof data.sizeStock === 'object') {
+          const updatedSizes: Record<string, number> = { ...data.sizeStock };
+          let touched = false;
+          for (const [sz, qty] of Object.entries(entry.sizes)) {
+            if (typeof updatedSizes[sz] === 'number') {
+              updatedSizes[sz] = Math.max(0, updatedSizes[sz] + qty);
+              touched = true;
+            }
+          }
+          if (touched) {
+            nextSizeStock = updatedSizes;
+          }
+        }
+
+        restockUpdates.push({ ref: clothRef, nextStock, nextSizeStock });
+      }
+    }
+
+    // 3. Single atomic WriteBatch: delete order + delete linked transactions + restock + update CRM
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'orders', order.id));
+
+    const deletedTransactionIds = Array.from(trxIdsSet);
+    for (const trxId of deletedTransactionIds) {
+      batch.delete(doc(db, 'transactions', trxId));
+    }
+
+    for (const ru of restockUpdates) {
+      if (ru.nextSizeStock) {
+        batch.update(ru.ref, { stock: ru.nextStock, sizeStock: ru.nextSizeStock });
+      } else {
+        batch.update(ru.ref, { stock: ru.nextStock });
+      }
+    }
+
+    if (updatedClientRecord) {
+      batch.set(
+        doc(db, 'clients', updatedClientRecord.id),
+        sanitizeForFirestore({
+          ...updatedClientRecord,
+          ...(boutiqueId ? { boutiqueId } : {}),
+        }),
+        { merge: true }
+      );
+    }
+
+    await batch.commit();
+    return { deletedTransactionIds };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `orders/${order.id}`);
+    throw error;
+  }
+};
+
+/**
  * Save or update a client in Firestore
  */
 export const saveClientToFirestore = async (client: Client): Promise<void> => {
