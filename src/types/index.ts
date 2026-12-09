@@ -189,6 +189,36 @@ export interface ClothingItem {
   boutiqueId?: string;
 }
 
+export type StockMovementType =
+  | 'initial_stock'
+  | 'sale_deduction'
+  | 'order_return'
+  | 'order_modification'
+  | 'order_cancellation'
+  | 'order_deletion_restock'
+  | 'manual_adjustment'
+  | 'diagnostic_correction';
+
+export interface StockMovement {
+  id: string;
+  boutiqueId: string;
+  clothingId: string;
+  clothingName: string;
+  sku?: string;
+  type: StockMovementType;
+  quantityDelta: number;
+  size?: string;
+  sizeDeltas?: Record<string, number>;
+  previousStock?: number;
+  newStock?: number;
+  orderId?: string;
+  invoiceNumber?: string;
+  returnId?: string;
+  reason?: string;
+  actorName: string;
+  timestamp: string;
+}
+
 export type PaymentMethod = 'wave' | 'orange_money' | 'cash';
 
 export type OrderPaymentMethod = PaymentMethod | 'mixte';

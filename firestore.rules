@@ -247,7 +247,7 @@ service cloud.firestore {
         ('boutiqueId' in existing() && existing().boutiqueId is string && existing().boutiqueId.size() > 0)
           ? ((!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
              (isSuperAdmin() || isTenantMember(existing().boutiqueId) || isBoutiqueOwner(existing().boutiqueId)))
-          : ('boutiqueId' in incoming() && (isSuperAdmin() || isTenantMember(incoming().boutiqueId) || isBoutiqueOwner(incoming().boutiqueId)))
+          : isSuperAdmin()
       );
       allow delete: if isSignedIn() && isValidId(orderId) && (
         isSuperAdmin() ||
@@ -280,13 +280,52 @@ service cloud.firestore {
         ('boutiqueId' in existing() && existing().boutiqueId is string && existing().boutiqueId.size() > 0)
           ? ((!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
              (isSuperAdmin() || isTenantMember(existing().boutiqueId) || isBoutiqueOwner(existing().boutiqueId)))
-          : ('boutiqueId' in incoming() && (isSuperAdmin() || isTenantMember(incoming().boutiqueId) || isBoutiqueOwner(incoming().boutiqueId)))
+          : isSuperAdmin()
       );
       allow delete: if isSignedIn() && isValidId(itemId) && (
         isSuperAdmin() ||
         ('boutiqueId' in existing() && (
           isBoutiqueOwner(existing().boutiqueId) ||
           (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
+        ))
+      );
+    }
+
+    // Stock Movements Ledger (Top-level Multi-tenant Inventory Traceability)
+    match /stock_movements/{movementId} {
+      allow get: if isSignedIn() && isValidId(movementId) && (
+        isSuperAdmin() ||
+        ('boutiqueId' in existing() && isTenantMember(existing().boutiqueId))
+      );
+      allow list: if isSignedIn() && (
+        isSuperAdmin() ||
+        ('boutiqueId' in existing() && hasStoreAccessInProfile(existing().boutiqueId))
+      );
+      allow create: if isSignedIn() && isValidId(movementId) &&
+        'boutiqueId' in incoming() &&
+        incoming().boutiqueId is string &&
+        incoming().boutiqueId.size() > 0 &&
+        'clothingId' in incoming() &&
+        incoming().clothingId is string &&
+        incoming().clothingId.size() > 0 &&
+        'quantityDelta' in incoming() &&
+        incoming().quantityDelta is number && (
+          isSuperAdmin() ||
+          isTenantMember(incoming().boutiqueId) ||
+          isBoutiqueOwner(incoming().boutiqueId)
+        );
+      allow update: if isSignedIn() && isValidId(movementId) &&
+        'boutiqueId' in existing() &&
+        (!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) && (
+          isSuperAdmin() ||
+          isBoutiqueOwner(existing().boutiqueId) ||
+          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
+        );
+      allow delete: if isSignedIn() && isValidId(movementId) && (
+        isSuperAdmin() ||
+        ('boutiqueId' in existing() && (
+          isBoutiqueOwner(existing().boutiqueId) ||
+          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin'])
         ))
       );
     }
@@ -313,7 +352,7 @@ service cloud.firestore {
         ('boutiqueId' in existing() && existing().boutiqueId is string && existing().boutiqueId.size() > 0)
           ? ((!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
              (isSuperAdmin() || isTenantMember(existing().boutiqueId) || isBoutiqueOwner(existing().boutiqueId)))
-          : ('boutiqueId' in incoming() && (isSuperAdmin() || isTenantMember(incoming().boutiqueId) || isBoutiqueOwner(incoming().boutiqueId)))
+          : isSuperAdmin()
       );
       allow delete: if isSignedIn() && isValidId(clothId) && (
         isSuperAdmin() ||
@@ -472,7 +511,7 @@ service cloud.firestore {
         ('boutiqueId' in existing() && existing().boutiqueId is string && existing().boutiqueId.size() > 0)
           ? ((!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
              (isSuperAdmin() || isTenantMember(existing().boutiqueId) || isBoutiqueOwner(existing().boutiqueId)))
-          : ('boutiqueId' in incoming() && (isSuperAdmin() || isTenantMember(incoming().boutiqueId) || isBoutiqueOwner(incoming().boutiqueId)))
+          : isSuperAdmin()
       );
       allow delete: if isSignedIn() && isValidId(clientId) && (
         isSuperAdmin() ||

@@ -31,7 +31,8 @@ import {
   OrderItem,
   StoreMember,
   StoreInvitation,
-  StoreCategory
+  StoreCategory,
+  StockMovement
 } from '../types';
 
 const SUPER_ADMIN_EMAIL = 'abdourahmanebathily1@gmail.com';
@@ -378,6 +379,42 @@ export const subscribeToBoutiqueClothes = (
     );
   } catch (err) {
     console.error('Failed to subscribe to clothes:', err);
+    return () => {};
+  }
+};
+
+/**
+ * Real-time listener for stock movements in active boutique
+ */
+export const subscribeToBoutiqueStockMovements = (
+  boutiqueId: string,
+  onUpdate: (movements: StockMovement[]) => void,
+  onError?: (err: any) => void
+): Unsubscribe => {
+  if (!auth.currentUser || !boutiqueId) {
+    return () => {};
+  }
+  try {
+    const movCol = collection(db, 'stock_movements');
+    const q = query(movCol, where('boutiqueId', '==', boutiqueId));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list: StockMovement[] = [];
+        snapshot.forEach((d) => {
+          list.push({ ...(d.data() as StockMovement), id: d.id });
+        });
+        list.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+        onUpdate(list);
+      },
+      (error) => {
+        if (!auth.currentUser) return;
+        console.warn('Error in stock movements listener:', error);
+        if (onError) onError(error);
+      }
+    );
+  } catch (err) {
+    console.error('Failed to subscribe to stock movements:', err);
     return () => {};
   }
 };
@@ -804,8 +841,87 @@ export const deleteClothingItemFromFirestore = async (id: string): Promise<void>
 };
 
 /**
+ * Save a single stock movement record in Firestore
+ */
+export const saveStockMovementToFirestore = async (movement: StockMovement): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    const docRef = doc(db, 'stock_movements', movement.id);
+    await setDoc(docRef, sanitizeForFirestore(movement));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stock_movements/${movement.id}`);
+  }
+};
+
+/**
+ * Atomically apply inventory diagnostic fixes (clothes updates + reconciling stock movements),
+ * chunked safely below Firestore's 500-operations batch ceiling.
+ */
+export const applyInventoryDiagnosticFixInFirestore = async (params: {
+  boutiqueId: string;
+  clothesUpdates: Array<{
+    id: string;
+    stock: number;
+    sizes: string[];
+    sizeStock?: Record<string, number>;
+    clearSizeStock?: boolean;
+  }>;
+  stockMovementsToCreate: StockMovement[];
+}): Promise<void> => {
+  if (!auth.currentUser) return;
+  const { boutiqueId, clothesUpdates, stockMovementsToCreate } = params;
+
+  type BatchOp =
+    | { kind: 'cloth'; payload: (typeof clothesUpdates)[number] }
+    | { kind: 'movement'; payload: StockMovement };
+
+  const allOps: BatchOp[] = [
+    ...clothesUpdates.map((c) => ({ kind: 'cloth' as const, payload: c })),
+    ...stockMovementsToCreate.map((m) => ({ kind: 'movement' as const, payload: m })),
+  ];
+
+  if (allOps.length === 0) return;
+
+  try {
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < allOps.length; i += CHUNK_SIZE) {
+      const slice = allOps.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const op of slice) {
+        if (op.kind === 'cloth') {
+          const clothRef = doc(db, 'clothes', op.payload.id);
+          const updateData: Record<string, any> = {
+            stock: op.payload.stock,
+            sizes: op.payload.sizes,
+          };
+          if (op.payload.clearSizeStock) {
+            updateData.sizeStock = deleteField();
+          } else if (op.payload.sizeStock) {
+            updateData.sizeStock = op.payload.sizeStock;
+          }
+          batch.update(clothRef, updateData);
+        } else {
+          const movRef = doc(db, 'stock_movements', op.payload.id);
+          batch.set(
+            movRef,
+            sanitizeForFirestore({
+              ...op.payload,
+              boutiqueId: op.payload.boutiqueId || boutiqueId,
+            })
+          );
+        }
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `inventory_diagnostic/${boutiqueId}`);
+  }
+};
+
+/**
  * ATOMIC SALE EXECUTION:
- * Writes Order + Updates Client + Deducts Product Stock + Records Transaction atomically!
+ * Writes Order + Deducts Product Stock + Updates Client + Records Transaction(s)
+ * inside a SINGLE atomic Firestore writeBatch (all-or-nothing, zero partial drift).
  */
 export const executeOrderSaleTransaction = async (params: {
   order: Order;
@@ -814,72 +930,24 @@ export const executeOrderSaleTransaction = async (params: {
   transactionRecord?: Transaction;
   transactionRecords?: Transaction[];
   clientRecord?: Client;
+  stockMovements?: StockMovement[];
 }): Promise<void> => {
   if (!auth.currentUser) return;
-  const { order, cartItems, boutiqueId, transactionRecord, transactionRecords, clientRecord } = params;
+  const {
+    order,
+    cartItems,
+    boutiqueId,
+    transactionRecord,
+    transactionRecords,
+    clientRecord,
+    stockMovements = [],
+  } = params;
 
   const effectiveBoutiqueId = (boutiqueId || order.boutiqueId || '').trim();
-
-  // 1. Enregistrer la commande de manière prioritaire et directe
-  const orderRef = doc(db, 'orders', order.id);
-  const cleanOrderData: Record<string, any> = {
-    ...order,
-    ...(effectiveBoutiqueId ? { boutiqueId: effectiveBoutiqueId } : {}),
-  };
-  try {
-    await setDoc(orderRef, sanitizeForFirestore(cleanOrderData));
-    console.log('⚡ [Sale Execution] Commande enregistrée avec succès dans Firestore:', order.id);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `orders/${order.id}`);
+  if (!effectiveBoutiqueId) {
+    throw new Error('Boutique active manquante pour enregistrer cette vente.');
   }
 
-  // 2. Décrémentation du stock pour chaque article du panier
-  for (const item of cartItems) {
-    if (!item.clothingId) continue;
-    try {
-      const clothRef = doc(db, 'clothes', item.clothingId);
-      const clothSnap = await getDoc(clothRef);
-      if (clothSnap.exists()) {
-        const data = clothSnap.data();
-        const currentStock = typeof data.stock === 'number' ? data.stock : 0;
-        const newStock = Math.max(0, currentStock - item.quantity);
-        const updateData: Record<string, any> = { stock: newStock };
-
-        if (data.sizeStock && item.size && typeof data.sizeStock[item.size] === 'number') {
-          const currentSizeStock = data.sizeStock[item.size] || 0;
-          const newSizeStock = {
-            ...data.sizeStock,
-            [item.size]: Math.max(0, currentSizeStock - item.quantity),
-          };
-          updateData.sizeStock = newSizeStock;
-        }
-
-        if (!data.boutiqueId && effectiveBoutiqueId) {
-          updateData.boutiqueId = effectiveBoutiqueId;
-        }
-
-        await updateDoc(clothRef, updateData);
-      }
-    } catch (stockErr) {
-      console.warn('⚡ [Sale Execution] Note décrémentation stock article:', item.clothingId, stockErr);
-    }
-  }
-
-  // 3. Mise à jour de la fiche client CRM
-  if (clientRecord) {
-    try {
-      const clientRef = doc(db, 'clients', clientRecord.id);
-      const cleanClientData: Record<string, any> = {
-        ...clientRecord,
-        ...(effectiveBoutiqueId ? { boutiqueId: effectiveBoutiqueId } : {}),
-      };
-      await setDoc(clientRef, sanitizeForFirestore(cleanClientData), { merge: true });
-    } catch (cliErr) {
-      console.warn('⚡ [Sale Execution] Note mise à jour client CRM:', cliErr);
-    }
-  }
-
-  // 4. Enregistrement atomique des transactions financières (simple ou paiement mixte)
   const recordsToWrite =
     transactionRecords && transactionRecords.length > 0
       ? transactionRecords
@@ -887,21 +955,141 @@ export const executeOrderSaleTransaction = async (params: {
       ? [transactionRecord]
       : [];
 
-  if (recordsToWrite.length > 0) {
-    try {
-      const batch = writeBatch(db);
-      for (const trx of recordsToWrite) {
-        const trxRef = doc(db, 'transactions', trx.id);
-        const cleanTrxData: Record<string, any> = {
-          ...trx,
-          ...(effectiveBoutiqueId ? { boutiqueId: effectiveBoutiqueId } : {}),
-        };
-        batch.set(trxRef, sanitizeForFirestore(cleanTrxData));
-      }
-      await batch.commit();
-    } catch (trxErr) {
-      console.warn('⚡ [Sale Execution] Note enregistrement transaction financière:', trxErr);
+  try {
+    // 1. Pre-read existing catalog docs so stock & sizeStock updates are computed safely before commit
+    const qtyByCloth = new Map<string, { totalQty: number; bySize: Record<string, number> }>();
+    for (const item of cartItems) {
+      if (!item.clothingId || item.quantity <= 0) continue;
+      const entry = qtyByCloth.get(item.clothingId) || { totalQty: 0, bySize: {} };
+      entry.totalQty += item.quantity;
+      const sz = item.size || 'Unique';
+      entry.bySize[sz] = (entry.bySize[sz] || 0) + item.quantity;
+      qtyByCloth.set(item.clothingId, entry);
     }
+
+    const stockUpdates: Array<{
+      ref: ReturnType<typeof doc>;
+      updateData: Record<string, any>;
+    }> = [];
+
+    for (const [clothingId, entry] of qtyByCloth.entries()) {
+      const clothRef = doc(db, 'clothes', clothingId);
+      const clothSnap = await getDoc(clothRef);
+      if (!clothSnap.exists()) continue;
+
+      const data = clothSnap.data() as Record<string, any>;
+      const currentStock = typeof data.stock === 'number' ? data.stock : 0;
+      const updateData: Record<string, any> = {
+        stock: Math.max(0, currentStock - entry.totalQty),
+      };
+
+      if (data.sizeStock && typeof data.sizeStock === 'object') {
+        const nextSizeStock: Record<string, number> = { ...data.sizeStock };
+        let touched = false;
+        for (const [sz, qty] of Object.entries(entry.bySize)) {
+          if (typeof nextSizeStock[sz] === 'number') {
+            nextSizeStock[sz] = Math.max(0, nextSizeStock[sz] - qty);
+            touched = true;
+          }
+        }
+        if (touched) {
+          updateData.sizeStock = nextSizeStock;
+        }
+      }
+
+      if (!data.boutiqueId && effectiveBoutiqueId) {
+        updateData.boutiqueId = effectiveBoutiqueId;
+      }
+
+      stockUpdates.push({ ref: clothRef, updateData });
+    }
+
+    // 2. Commit Order + Stock + Client + Transactions in a SINGLE atomic batch
+    const batch = writeBatch(db);
+
+    const orderRef = doc(db, 'orders', order.id);
+    const cleanOrderData: Record<string, any> = {
+      ...order,
+      boutiqueId: effectiveBoutiqueId,
+    };
+    batch.set(orderRef, sanitizeForFirestore(cleanOrderData));
+
+    for (const su of stockUpdates) {
+      batch.update(su.ref, su.updateData);
+    }
+
+    if (clientRecord) {
+      const clientRef = doc(db, 'clients', clientRecord.id);
+      const cleanClientData: Record<string, any> = {
+        ...clientRecord,
+        boutiqueId: effectiveBoutiqueId,
+      };
+      batch.set(clientRef, sanitizeForFirestore(cleanClientData), { merge: true });
+    }
+
+    for (const trx of recordsToWrite) {
+      const trxRef = doc(db, 'transactions', trx.id);
+      const cleanTrxData: Record<string, any> = {
+        ...trx,
+        boutiqueId: effectiveBoutiqueId,
+      };
+      batch.set(trxRef, sanitizeForFirestore(cleanTrxData));
+    }
+
+    for (const mov of stockMovements) {
+      const movRef = doc(db, 'stock_movements', mov.id);
+      batch.set(
+        movRef,
+        sanitizeForFirestore({
+          ...mov,
+          boutiqueId: effectiveBoutiqueId,
+        })
+      );
+    }
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `orders/${order.id}`);
+  }
+};
+
+/**
+ * Batch delete orphaned/obsolete transactions or write missing settled-order transactions atomically.
+ */
+export const reconcileTransactionsBatchInFirestore = async (params: {
+  boutiqueId: string;
+  transactionIdsToDelete?: string[];
+  transactionsToCreate?: Transaction[];
+  ordersToCreate?: Order[];
+}): Promise<void> => {
+  if (!auth.currentUser) return;
+  const {
+    boutiqueId,
+    transactionIdsToDelete = [],
+    transactionsToCreate = [],
+    ordersToCreate = [],
+  } = params;
+
+  try {
+    const batch = writeBatch(db);
+    for (const trxId of Array.from(new Set(transactionIdsToDelete.filter(Boolean)))) {
+      batch.delete(doc(db, 'transactions', trxId));
+    }
+    for (const trx of transactionsToCreate) {
+      batch.set(
+        doc(db, 'transactions', trx.id),
+        sanitizeForFirestore({ ...trx, ...(boutiqueId ? { boutiqueId } : {}) })
+      );
+    }
+    for (const ord of ordersToCreate) {
+      batch.set(
+        doc(db, 'orders', ord.id),
+        sanitizeForFirestore({ ...ord, ...(boutiqueId ? { boutiqueId } : {}) })
+      );
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `reconcile/${boutiqueId}`);
   }
 };
 
@@ -1011,6 +1199,7 @@ export const updateOrderWithReconciliationInFirestore = async (params: {
   transactionIdsToDelete: string[];
   transactionRecordsToWrite: Transaction[];
   clientRecordsToSave?: Client[];
+  stockMovements?: StockMovement[];
 }): Promise<void> => {
   if (!auth.currentUser) return;
   const {
@@ -1021,6 +1210,7 @@ export const updateOrderWithReconciliationInFirestore = async (params: {
     transactionIdsToDelete,
     transactionRecordsToWrite,
     clientRecordsToSave = [],
+    stockMovements = [],
   } = params;
 
   try {
@@ -1113,6 +1303,17 @@ export const updateOrderWithReconciliationInFirestore = async (params: {
       );
     }
 
+    for (const mov of stockMovements) {
+      const movRef = doc(db, 'stock_movements', mov.id);
+      batch.set(
+        movRef,
+        sanitizeForFirestore({
+          ...mov,
+          ...(boutiqueId ? { boutiqueId } : {}),
+        })
+      );
+    }
+
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
@@ -1129,12 +1330,20 @@ export const deleteOrderPermanentlyInFirestore = async (params: {
   linkedTransactionIds: string[];
   shouldRestock: boolean;
   updatedClientRecord?: Client;
+  stockMovements?: StockMovement[];
 }): Promise<{ deletedTransactionIds: string[] }> => {
   if (!auth.currentUser) {
     return { deletedTransactionIds: Array.from(new Set(params.linkedTransactionIds)) };
   }
 
-  const { order, boutiqueId, linkedTransactionIds, shouldRestock, updatedClientRecord } = params;
+  const {
+    order,
+    boutiqueId,
+    linkedTransactionIds,
+    shouldRestock,
+    updatedClientRecord,
+    stockMovements = [],
+  } = params;
 
   try {
     // 1. Collect all linked transaction IDs (local + server query fallback so no leg is orphaned)
@@ -1224,6 +1433,16 @@ export const deleteOrderPermanentlyInFirestore = async (params: {
           ...(boutiqueId ? { boutiqueId } : {}),
         }),
         { merge: true }
+      );
+    }
+
+    for (const mov of stockMovements) {
+      batch.set(
+        doc(db, 'stock_movements', mov.id),
+        sanitizeForFirestore({
+          ...mov,
+          ...(boutiqueId ? { boutiqueId } : {}),
+        })
       );
     }
 

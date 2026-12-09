@@ -22,6 +22,7 @@ import {
   PaymentMethod,
   PaymentSplit,
   PermissionKey,
+  StockMovement,
   StoreCategory,
   StoreInvitation,
   StoreMember,
@@ -45,6 +46,16 @@ import {
   normalizePaymentSplits,
   resolveOrderPaymentMethod,
 } from '../utils/paymentUtils';
+import {
+  buildReconciliationReport,
+  ReconciliationReport,
+} from '../utils/reconciliationUtils';
+import {
+  buildInventoryAutoFixPlan,
+  buildInventoryDiagnosticReport,
+  InventoryDiagnosticReport,
+  sanitizeSizeStockForItem,
+} from '../utils/inventoryDiagnosticUtils';
 import {
   INITIAL_AUDIT_LOGS,
   INITIAL_BOUTIQUES,
@@ -105,6 +116,7 @@ import {
 } from '../firebase';
 import {
   subscribeToBoutiqueClothes,
+  subscribeToBoutiqueStockMovements,
   subscribeToBoutiqueOrders,
   subscribeToBoutiqueClients,
   subscribeToBoutiqueTransactions,
@@ -118,10 +130,13 @@ import {
   findBoutiquesByEmailOrId,
   saveBoutiqueToFirestore,
   saveClothingItemToFirestore,
+  saveStockMovementToFirestore,
+  applyInventoryDiagnosticFixInFirestore,
   saveStoreCategoryToFirestore,
   updateClothingItemInFirestore,
   deleteClothingItemFromFirestore,
   executeOrderSaleTransaction,
+  reconcileTransactionsBatchInFirestore,
   settleOrderInFirestore,
   updateOrderWithReconciliationInFirestore,
   deleteOrderPermanentlyInFirestore,
@@ -275,6 +290,16 @@ interface StoreContextType {
 
   // Clothing inventory management (Real Firestore)
   clothes: ClothingItem[];
+  stockMovements: StockMovement[];
+  inventoryDiagnosticReport: InventoryDiagnosticReport;
+  autoFixInventoryDivergences: (options?: {
+    targetClothingIds?: string[];
+    alignMode?: 'align_ledger_to_physical' | 'align_physical_to_ledger';
+  }) => Promise<{
+    fixedArticlesCount: number;
+    fixedSizesCount: number;
+    createdMovementsCount: number;
+  }>;
   customCategories: StoreCategory[];
   availableCategories: CategoryOption[];
   addCustomCategory: (
@@ -350,6 +375,10 @@ interface StoreContextType {
   // Accounting, Expenses & Ledger
   transactions: Transaction[];
   financialStats: FinancialStats;
+  reconciliationReport: ReconciliationReport;
+  purgeOrphanTransactions: (transactionIds: string[]) => Promise<number>;
+  restoreOrderFromOrphanTransaction: (transactionId: string) => Promise<Order>;
+  syncMissingOrderTransactions: (orderIds: string[]) => Promise<number>;
   addExpense: (data: {
     amount: number;
     expenseCategory: string;
@@ -615,6 +644,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Real data arrays starting from zero
   const [clothes, setClothes] = useState<ClothingItem[]>(() => INITIAL_CLOTHES);
+  const [stockMovements, setStockMovements] = useState<StockMovement[]>([]);
   const [orders, setOrders] = useState<Order[]>(() => INITIAL_ORDERS);
   const [clients, setClients] = useState<Client[]>(() => INITIAL_CLIENTS);
   const [transactions, setTransactions] = useState<Transaction[]>(() => INITIAL_TRANSACTIONS);
@@ -1034,6 +1064,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const activeBoutiqueId = currentBoutique.id;
 
     // Isolation stricte lors du changement de boutique : réinitialiser immédiatement les données de l'ancienne boutique
+    setStockMovements([]);
     setOrders([]);
     setClients([]);
     setTransactions([]);
@@ -1143,6 +1174,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setCustomCategories(cats);
     });
 
+    // 10. Stock movements ledger subscription scoped strictly to active boutique
+    const unsubStockMovements = subscribeToBoutiqueStockMovements(activeBoutiqueId, (movs) => {
+      if (!isEffectActive) return;
+      setStockMovements(movs);
+    });
+
     return () => {
       isEffectActive = false;
       unsubClothes();
@@ -1155,6 +1192,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       unsubMembers();
       unsubInvitations();
       unsubCategories();
+      unsubStockMovements();
     };
   }, [firebaseUser, currentBoutique?.id, isFirebaseLoading]);
 
@@ -2102,9 +2140,34 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       console.error('⚡ [Stock/Clothes] Erreur sauvegarde Firestore:', saveErr);
     }
 
+    const nowTs = formatLocalDateTime(new Date()).dateTime;
+    if (newItem.stock > 0) {
+      const initMovement: StockMovement = {
+        id: `mov-init-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        boutiqueId: targetBoutiqueId,
+        clothingId: newItem.id,
+        clothingName: newItem.name,
+        sku: newItem.sku,
+        type: 'initial_stock',
+        quantityDelta: newItem.stock,
+        previousStock: 0,
+        newStock: newItem.stock,
+        ...(newItem.sizeStock ? { sizeDeltas: { ...newItem.sizeStock } } : {}),
+        reason: 'Création nouvel article en catalogue',
+        actorName: currentUser.name,
+        timestamp: nowTs,
+      };
+      setStockMovements((prev) => [initMovement, ...prev.filter((m) => m.id !== initMovement.id)]);
+      if (firebaseUser) {
+        saveStockMovementToFirestore(initMovement).catch((err) =>
+          console.warn('⚡ [StockMovement] Erreur création mouvement initial:', err)
+        );
+      }
+    }
+
     const log: AuditLog = {
       id: `log-${Date.now()}`,
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 16),
+      timestamp: nowTs,
       actorName: currentUser.name,
       role: currentUser.role,
       action: 'Nouvel article ajouté',
@@ -2228,7 +2291,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       throw new Error(errMsg);
     }
 
-    const targetBoutiqueId = currentBoutique.id || currentUser.boutiqueId || (boutiques.length > 0 ? boutiques[0].id : '');
+    const previousItem = clothes.find((c) => c.id === id);
+    const targetBoutiqueId =
+      previousItem?.boutiqueId ||
+      currentBoutique.id ||
+      currentUser.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '');
 
     setClothes((prev) => {
       const updated = prev.map((item) => (item.id === id ? { ...item, ...updates } : item));
@@ -2246,6 +2314,34 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } catch (updateErr) {
       console.error('⚡ [Stock/Clothes] Erreur mise à jour Firestore:', updateErr);
     }
+
+    if (previousItem && typeof updates.stock === 'number' && targetBoutiqueId) {
+      const prevStock = Math.max(0, Number(previousItem.stock) || 0);
+      const nextStock = Math.max(0, Number(updates.stock) || 0);
+      const qtyDelta = nextStock - prevStock;
+      if (qtyDelta !== 0) {
+        const mov: StockMovement = {
+          id: `mov-adj-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          boutiqueId: targetBoutiqueId,
+          clothingId: id,
+          clothingName: updates.name || previousItem.name,
+          sku: updates.sku || previousItem.sku,
+          type: 'manual_adjustment',
+          quantityDelta: qtyDelta,
+          previousStock: prevStock,
+          newStock: nextStock,
+          reason: 'Modification fiche stock / répartition par taille',
+          actorName: currentUser.name,
+          timestamp: formatLocalDateTime(new Date()).dateTime,
+        };
+        setStockMovements((prev) => [mov, ...prev.filter((m) => m.id !== mov.id)]);
+        if (firebaseUser) {
+          saveStockMovementToFirestore(mov).catch((e) =>
+            console.warn('⚡ [StockMovement] Erreur journalisation modification stock:', e)
+          );
+        }
+      }
+    }
   };
 
   const adjustStock = async (id: string, delta: number) => {
@@ -2258,11 +2354,48 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const item = clothes.find((c) => c.id === id);
     if (!item) return;
 
-    const newStock = Math.max(0, item.stock + delta);
-    const targetBoutiqueId = currentBoutique.id || currentUser.boutiqueId || (boutiques.length > 0 ? boutiques[0].id : '');
+    const prevStock = Math.max(0, Number(item.stock) || 0);
+    const newStock = Math.max(0, prevStock + delta);
+    const actualDelta = newStock - prevStock;
+    const sizeCheck = sanitizeSizeStockForItem(item);
+
+    let nextSizeStock: Record<string, number> | undefined = item.sizeStock;
+    if (sizeCheck.hasSizes && item.sizes.length > 0) {
+      const mapClone: Record<string, number> = { ...(sizeCheck.nextSizeStock || {}) };
+      const curSum = item.sizes.reduce((s, sz) => s + (mapClone[sz] || 0), 0);
+      let diff = newStock - curSum;
+      if (diff > 0) {
+        mapClone[item.sizes[0]] = (mapClone[item.sizes[0]] || 0) + diff;
+      } else if (diff < 0) {
+        for (const sz of item.sizes) {
+          if (diff >= 0) break;
+          const avail = mapClone[sz] || 0;
+          const take = Math.min(avail, Math.abs(diff));
+          mapClone[sz] = avail - take;
+          diff += take;
+        }
+      }
+      nextSizeStock = mapClone;
+    }
+
+    if (actualDelta === 0 && !sizeCheck.needsSizeFix) return;
+
+    const targetBoutiqueId =
+      item.boutiqueId ||
+      currentBoutique.id ||
+      currentUser.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '');
 
     setClothes((prev) => {
-      const updated = prev.map((c) => (c.id === id ? { ...c, stock: newStock } : c));
+      const updated = prev.map((c) =>
+        c.id === id
+          ? {
+              ...c,
+              stock: newStock,
+              ...(sizeCheck.hasSizes ? { sizeStock: nextSizeStock } : {}),
+            }
+          : c
+      );
       if (targetBoutiqueId) {
         try {
           localStorage.setItem(`modaflow_custom_clothes_${targetBoutiqueId}`, JSON.stringify(updated));
@@ -2272,10 +2405,36 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     try {
-      await updateClothingItemInFirestore(id, { stock: newStock });
+      await updateClothingItemInFirestore(
+        id,
+        sizeCheck.hasSizes ? { stock: newStock, sizeStock: nextSizeStock } : { stock: newStock }
+      );
       console.log('⚡ [Stock] Stock ajusté dans Firestore:', id, '| Nouveau total:', newStock);
     } catch (err) {
       console.error('⚡ [Stock] Erreur ajustement stock Firestore:', err);
+    }
+
+    if (actualDelta !== 0 && targetBoutiqueId) {
+      const mov: StockMovement = {
+        id: `mov-adj-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        boutiqueId: targetBoutiqueId,
+        clothingId: item.id,
+        clothingName: item.name,
+        sku: item.sku,
+        type: 'manual_adjustment',
+        quantityDelta: actualDelta,
+        previousStock: prevStock,
+        newStock,
+        reason: actualDelta > 0 ? `Ajustement manuel (+${actualDelta})` : `Ajustement manuel (${actualDelta})`,
+        actorName: currentUser.name,
+        timestamp: formatLocalDateTime(new Date()).dateTime,
+      };
+      setStockMovements((prev) => [mov, ...prev.filter((m) => m.id !== mov.id)]);
+      if (firebaseUser) {
+        saveStockMovementToFirestore(mov).catch((e) =>
+          console.warn('⚡ [StockMovement] Erreur enregistrement ajustement stock:', e)
+        );
+      }
     }
   };
 
@@ -2459,6 +2618,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const sessionTrxs = transactions.filter((t) => {
+      if (t.boutiqueId && activeCashSession.storeId && t.boutiqueId !== activeCashSession.storeId) {
+        return false;
+      }
       if (t.cashSessionId) return t.cashSessionId === activeCashSession.id;
       return Boolean(t.timestamp && activeCashSession.openedAt && t.timestamp >= activeCashSession.openedAt);
     });
@@ -2515,6 +2677,33 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [activeCashSession, transactions]);
 
+  const extractYearMaxSequence = (
+    values: Array<string | undefined>,
+    prefix: string,
+    year: number
+  ): number => {
+    const regex = new RegExp(`^${prefix}-${year}-(\\d+)$`);
+    let maxSeq = 0;
+    for (const val of values) {
+      if (!val) continue;
+      const match = String(val).trim().match(regex);
+      if (match) {
+        const parsed = parseInt(match[1], 10);
+        if (!Number.isNaN(parsed) && parsed > maxSeq) {
+          maxSeq = parsed;
+        }
+      }
+    }
+    return maxSeq;
+  };
+
+  const generateUniqueOrderId = (boutiqueId: string): string => {
+    const safePrefix =
+      (boutiqueId || 'btq').replace(/[^a-zA-Z0-9]/g, '').slice(-6).toLowerCase() || 'btq';
+    const rand4 = Math.random().toString(36).substring(2, 6);
+    return `ord-${safePrefix}-${Date.now().toString(36)}-${rand4}`;
+  };
+
   const createOrder = async (orderData: {
     clientName: string;
     clientPhone: string;
@@ -2541,11 +2730,35 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
     }
 
+    // Résolution multi-niveaux du boutiqueId pour garantir l'isolation stricte & des IDs uniques par boutique
+    const targetBoutiqueId =
+      currentBoutique?.id ||
+      currentUser?.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '') ||
+      localStorage.getItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID) ||
+      '';
+
+    if (targetBoutiqueId && (!currentBoutique?.id || currentBoutique.id === '')) {
+      const matchedBtq = boutiques.find((b) => b.id === targetBoutiqueId);
+      if (matchedBtq) {
+        setCurrentBoutiqueState(matchedBtq);
+      }
+      try {
+        localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, targetBoutiqueId);
+      } catch {}
+    }
+
     const now = new Date();
     const { date: todayDate, dateTime: formattedDate } = formatLocalDateTime(now);
-    const orderSeq = String(orders.length + 1).padStart(3, '0');
-    const orderId = `CMD-${now.getFullYear()}-${orderSeq}`;
-    const invoiceNumber = `FAC-${now.getFullYear()}-${orderSeq}`;
+    const currentYear = now.getFullYear();
+    const maxInvoiceSeq = extractYearMaxSequence(
+      orders.map((o) => o.invoiceNumber),
+      'FAC',
+      currentYear
+    );
+    const nextInvoiceSeq = String(maxInvoiceSeq + 1).padStart(3, '0');
+    const orderId = generateUniqueOrderId(targetBoutiqueId);
+    const invoiceNumber = `FAC-${currentYear}-${nextInvoiceSeq}`;
 
     let driverName: string | undefined = undefined;
     if (orderData.deliveryDriverId) {
@@ -2577,24 +2790,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       normalizedSplits,
       fallbackAtomicMethod
     );
-
-    // Résolution multi-niveaux du boutiqueId pour garantir la persistance et l'isolation Firestore
-    const targetBoutiqueId =
-      currentBoutique?.id ||
-      currentUser?.boutiqueId ||
-      (boutiques.length > 0 ? boutiques[0].id : '') ||
-      localStorage.getItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID) ||
-      '';
-
-    if (targetBoutiqueId && (!currentBoutique?.id || currentBoutique.id === '')) {
-      const matchedBtq = boutiques.find((b) => b.id === targetBoutiqueId);
-      if (matchedBtq) {
-        setCurrentBoutiqueState(matchedBtq);
-      }
-      try {
-        localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, targetBoutiqueId);
-      } catch {}
-    }
 
     const newOrder: Order = {
       id: orderId,
@@ -2695,6 +2890,51 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
     }
 
+    // Mouvements de stock associés à cette vente
+    const saleMovements: StockMovement[] = [];
+    const saleGrouped = new Map<
+      string,
+      { name: string; sku?: string; qty: number; sizeDeltas: Record<string, number> }
+    >();
+    for (const ci of cart) {
+      if (!ci.clothingId || ci.clothingId === 'reconstructed' || ci.quantity <= 0) continue;
+      const existing = saleGrouped.get(ci.clothingId) || {
+        name: ci.clothingName,
+        sku: clothes.find((c) => c.id === ci.clothingId)?.sku,
+        qty: 0,
+        sizeDeltas: {},
+      };
+      existing.qty += ci.quantity;
+      const sz = ci.size || 'Unique';
+      existing.sizeDeltas[sz] = (existing.sizeDeltas[sz] || 0) - ci.quantity;
+      saleGrouped.set(ci.clothingId, existing);
+    }
+    const movBaseTs = Date.now();
+    let movSeq = 0;
+    for (const [clothingId, info] of saleGrouped.entries()) {
+      movSeq += 1;
+      const currentCloth = clothes.find((c) => c.id === clothingId);
+      const prevStock = currentCloth ? Math.max(0, Number(currentCloth.stock) || 0) : undefined;
+      saleMovements.push({
+        id: `mov-sale-${movBaseTs}-${movSeq}-${Math.random().toString(36).substring(2, 5)}`,
+        boutiqueId: targetBoutiqueId,
+        clothingId,
+        clothingName: info.name,
+        ...(info.sku ? { sku: info.sku } : {}),
+        type: 'sale_deduction',
+        quantityDelta: -info.qty,
+        ...(prevStock !== undefined
+          ? { previousStock: prevStock, newStock: Math.max(0, prevStock - info.qty) }
+          : {}),
+        sizeDeltas: info.sizeDeltas,
+        orderId: newOrder.id,
+        invoiceNumber: newOrder.invoiceNumber,
+        reason: `${orderData.status === 'livre_paye' ? 'Vente validée' : 'Commande'} ${newOrder.invoiceNumber} (${orderData.clientName})`,
+        actorName: currentUser.name,
+        timestamp: formattedDate,
+      });
+    }
+
     // If in demo mode (unauthenticated), update local state directly
     if (!firebaseUser) {
       setOrders((prev) => [newOrder, ...prev]);
@@ -2724,6 +2964,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (transactionRecords.length > 0) {
         setTransactions((prev) => [...transactionRecords, ...prev]);
       }
+      if (saleMovements.length > 0) {
+        setStockMovements((prev) => [...saleMovements, ...prev]);
+      }
     } else {
       // ATOMIC EXECUTION IN CLOUD FIRESTORE
       await executeOrderSaleTransaction({
@@ -2732,7 +2975,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         boutiqueId: targetBoutiqueId,
         transactionRecords,
         clientRecord,
+        stockMovements: saleMovements,
       });
+      if (saleMovements.length > 0) {
+        const movIds = new Set(saleMovements.map((m) => m.id));
+        setStockMovements((prev) => [...saleMovements, ...prev.filter((m) => !movIds.has(m.id))]);
+      }
     }
 
     clearCart();
@@ -3384,6 +3632,68 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     }
 
+    // Build StockMovement records for returns & item modifications (preserving algebraic sum = -order.items[clothingId].qty)
+    const orderStockMovements: StockMovement[] = [];
+    const returnQtyByCloth = new Map<string, number>();
+    const movBaseTs = Date.now();
+    let movSeq = 0;
+
+    for (const ret of appendedReturns) {
+      if (!ret.clothingId || ret.clothingId === 'reconstructed' || ret.quantity <= 0) continue;
+      movSeq += 1;
+      const cloth = clothes.find((c) => c.id === ret.clothingId);
+      const sz = ret.size || 'Unique';
+      returnQtyByCloth.set(ret.clothingId, (returnQtyByCloth.get(ret.clothingId) || 0) + ret.quantity);
+      orderStockMovements.push({
+        id: `mov-ret-${movBaseTs}-${movSeq}-${Math.random().toString(36).substring(2, 5)}`,
+        boutiqueId: targetBoutiqueId,
+        clothingId: ret.clothingId,
+        clothingName: ret.clothingName,
+        ...(cloth?.sku ? { sku: cloth.sku } : {}),
+        type: 'order_return',
+        quantityDelta: ret.quantity,
+        sizeDeltas: { [sz]: ret.quantity },
+        orderId: updatedOrder.id,
+        invoiceNumber: updatedOrder.invoiceNumber,
+        reason: `Retour client (${ret.reason || 'Retour'}) - ${updatedOrder.invoiceNumber}`,
+        actorName: currentUser.name,
+        timestamp: formattedDate,
+      });
+    }
+
+    for (const delta of stockDeltas) {
+      if (!delta.clothingId || delta.clothingId === 'reconstructed') continue;
+      const netDeltaInLedger = -delta.totalQtyDelta;
+      const coveredByReturn = returnQtyByCloth.get(delta.clothingId) || 0;
+      const remainder = netDeltaInLedger - coveredByReturn;
+      if (remainder === 0) continue;
+
+      movSeq += 1;
+      const cloth = clothes.find((c) => c.id === delta.clothingId);
+      const itemRef =
+        sanitizedItems.find((i) => i.clothingId === delta.clothingId) ||
+        targetOrder.items.find((i) => i.clothingId === delta.clothingId);
+      const invSizeDeltas: Record<string, number> = {};
+      Object.entries(delta.sizeDeltas).forEach(([sz, d]) => {
+        if (d !== 0) invSizeDeltas[sz] = -d;
+      });
+      orderStockMovements.push({
+        id: `mov-mod-${movBaseTs}-${movSeq}-${Math.random().toString(36).substring(2, 5)}`,
+        boutiqueId: targetBoutiqueId,
+        clothingId: delta.clothingId,
+        clothingName: cloth?.name || itemRef?.clothingName || delta.clothingId,
+        ...(cloth?.sku ? { sku: cloth.sku } : {}),
+        type: 'order_modification',
+        quantityDelta: remainder,
+        ...(Object.keys(invSizeDeltas).length > 0 ? { sizeDeltas: invSizeDeltas } : {}),
+        orderId: updatedOrder.id,
+        invoiceNumber: updatedOrder.invoiceNumber,
+        reason: `Modification vente ${updatedOrder.invoiceNumber}`,
+        actorName: currentUser.name,
+        timestamp: formattedDate,
+      });
+    }
+
     // Persist atomically to Firestore FIRST when authenticated so failures leave state clean
     if (firebaseUser) {
       await updateOrderWithReconciliationInFirestore({
@@ -3394,12 +3704,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         transactionIdsToDelete,
         transactionRecordsToWrite,
         clientRecordsToSave,
+        stockMovements: orderStockMovements,
       });
     }
 
     // Update local React state synchronously after persistence succeeds
     setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
     applyLocalStockDeltas(stockDeltas, targetBoutiqueId);
+    if (orderStockMovements.length > 0) {
+      const movIds = new Set(orderStockMovements.map((m) => m.id));
+      setStockMovements((prev) => [...orderStockMovements, ...prev.filter((m) => !movIds.has(m.id))]);
+    }
 
     if (transactionIdsToDelete.length > 0 || transactionRecordsToWrite.length > 0) {
       const delSet = new Set(transactionIdsToDelete);
@@ -3543,6 +3858,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       currentUser?.boutiqueId ||
       (boutiques.length > 0 ? boutiques[0].id : '');
 
+    const { isOwnerOrAdmin } = resolveEffectiveBoutiqueAccess(targetBoutiqueId);
+    const linkedOrderTrxs = transactions.filter(
+      (t) =>
+        ((t.type || 'vente') === 'vente' || t.type === 'remboursement') &&
+        (t.orderId === orderId ||
+          (Boolean(target.invoiceNumber) &&
+            t.invoiceNumber === target.invoiceNumber &&
+            (!t.boutiqueId || t.boutiqueId === targetBoutiqueId)))
+    );
+    const transactionIdsToDelete = linkedOrderTrxs.map((t) => t.id);
+
+    if (transactionIdsToDelete.length > 0 && !isOwnerOrAdmin) {
+      throw new Error(
+        `PERMISSION_DENIED : Cette vente comporte ${transactionIdsToDelete.length} écriture(s) encaissée(s). Seuls le Propriétaire ou un Administrateur peuvent l'annuler et retirer les encaissements.`
+      );
+    }
+
     const { dateTime: formattedDate } = formatLocalDateTime(new Date());
     const restockDeltas = computeOrderStockDeltas(target.items, []);
 
@@ -3560,18 +3892,53 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       boutiqueId: targetBoutiqueId,
     };
 
+    const cancellationMovements: StockMovement[] = restockDeltas
+      .filter((d) => d.clothingId && d.clothingId !== 'reconstructed' && d.totalQtyDelta !== 0)
+      .map((d, idx) => {
+        const cloth = clothes.find((c) => c.id === d.clothingId);
+        const itemRef = target.items.find((i) => i.clothingId === d.clothingId);
+        const invSizeDeltas: Record<string, number> = {};
+        Object.entries(d.sizeDeltas).forEach(([sz, val]) => {
+          if (val !== 0) invSizeDeltas[sz] = -val;
+        });
+        return {
+          id: `mov-cancel-${Date.now()}-${idx + 1}-${Math.random().toString(36).substring(2, 5)}`,
+          boutiqueId: targetBoutiqueId,
+          clothingId: d.clothingId,
+          clothingName: cloth?.name || itemRef?.clothingName || d.clothingId,
+          ...(cloth?.sku ? { sku: cloth.sku } : {}),
+          type: 'order_cancellation' as const,
+          quantityDelta: -d.totalQtyDelta,
+          ...(Object.keys(invSizeDeltas).length > 0 ? { sizeDeltas: invSizeDeltas } : {}),
+          orderId: target.id,
+          invoiceNumber: target.invoiceNumber,
+          reason: `Annulation vente ${target.invoiceNumber}${reason ? ` (${reason})` : ''}`,
+          actorName: currentUser.name,
+          timestamp: formattedDate,
+        };
+      });
+
     if (firebaseUser) {
       await updateOrderWithReconciliationInFirestore({
         order: cancelledOrder,
         boutiqueId: targetBoutiqueId,
         stockDeltas: restockDeltas,
-        transactionIdsToDelete: [],
+        transactionIdsToDelete,
         transactionRecordsToWrite: [],
+        stockMovements: cancellationMovements,
       });
     }
 
     applyLocalStockDeltas(restockDeltas, targetBoutiqueId);
+    if (cancellationMovements.length > 0) {
+      const movIds = new Set(cancellationMovements.map((m) => m.id));
+      setStockMovements((prev) => [...cancellationMovements, ...prev.filter((m) => !movIds.has(m.id))]);
+    }
     setOrders((prev) => prev.map((o) => (o.id === orderId ? cancelledOrder : o)));
+    if (transactionIdsToDelete.length > 0) {
+      const delSet = new Set(transactionIdsToDelete);
+      setTransactions((prev) => prev.filter((t) => !delSet.has(t.id)));
+    }
     if (activeInvoiceOrder?.id === orderId) {
       setActiveInvoiceOrder(cancelledOrder);
     }
@@ -3583,7 +3950,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       actorName: currentUser.name,
       role: currentUser.role,
       action: 'Annulation de vente',
-      details: `Facture ${target.invoiceNumber} (${target.clientName}, ${target.totalAmount.toLocaleString('fr-FR')} F) annulée · ${totalPieces} pièce(s) remise(s) en stock.${reason ? ` Motif : ${reason}` : ''}`,
+      details: `Facture ${target.invoiceNumber} (${target.clientName}, ${target.totalAmount.toLocaleString('fr-FR')} F) annulée · ${totalPieces} pièce(s) remise(s) en stock · ${transactionIdsToDelete.length} écriture(s) comptable(s) annulée(s).${reason ? ` Motif : ${reason}` : ''}`,
       boutiqueId: targetBoutiqueId,
     };
     setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
@@ -3657,6 +4024,34 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     }
 
+    const { dateTime: formattedDate } = formatLocalDateTime(new Date());
+    const restockDeltas = shouldRestock ? computeOrderStockDeltas(target.items, []) : [];
+    const deletionMovements: StockMovement[] = restockDeltas
+      .filter((d) => d.clothingId && d.clothingId !== 'reconstructed' && d.totalQtyDelta !== 0)
+      .map((d, idx) => {
+        const cloth = clothes.find((c) => c.id === d.clothingId);
+        const itemRef = target.items.find((i) => i.clothingId === d.clothingId);
+        const invSizeDeltas: Record<string, number> = {};
+        Object.entries(d.sizeDeltas).forEach(([sz, val]) => {
+          if (val !== 0) invSizeDeltas[sz] = -val;
+        });
+        return {
+          id: `mov-del-${Date.now()}-${idx + 1}-${Math.random().toString(36).substring(2, 5)}`,
+          boutiqueId: targetBoutiqueId,
+          clothingId: d.clothingId,
+          clothingName: cloth?.name || itemRef?.clothingName || d.clothingId,
+          ...(cloth?.sku ? { sku: cloth.sku } : {}),
+          type: 'order_deletion_restock' as const,
+          quantityDelta: -d.totalQtyDelta,
+          ...(Object.keys(invSizeDeltas).length > 0 ? { sizeDeltas: invSizeDeltas } : {}),
+          orderId: target.id,
+          invoiceNumber: target.invoiceNumber,
+          reason: `Suppression définitive vente ${target.invoiceNumber}${reason ? ` (${reason})` : ''}`,
+          actorName: currentUser.name,
+          timestamp: formattedDate,
+        };
+      });
+
     // 1. Suppression atomique Cloud Firestore PRIORITAIRE (ne pas muter l'UI si rejet serveur)
     let deletedTrxIds = localLinkedIds;
     if (firebaseUser) {
@@ -3666,6 +4061,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         linkedTransactionIds: localLinkedIds,
         shouldRestock,
         updatedClientRecord,
+        stockMovements: deletionMovements,
       });
       deletedTrxIds = res.deletedTransactionIds;
     }
@@ -3679,8 +4075,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     if (shouldRestock) {
-      const restockDeltas = computeOrderStockDeltas(target.items, []);
       applyLocalStockDeltas(restockDeltas, targetBoutiqueId);
+      if (deletionMovements.length > 0) {
+        const movIds = new Set(deletionMovements.map((m) => m.id));
+        setStockMovements((prev) => [...deletionMovements, ...prev.filter((m) => !movIds.has(m.id))]);
+      }
     }
 
     if (updatedClientRecord) {
@@ -3694,7 +4093,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     // 3. Journalisation obligatoire dans le journal d'audit
-    const { dateTime: formattedDate } = formatLocalDateTime(new Date());
     const cleanReason = (reason || '').trim();
     const log: AuditLog = {
       id: `log-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -3811,41 +4209,39 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   // FINANCIAL STATS COMPUTATION:
-  // Strictly separates gross revenue from expenses, calculating accurate net margins and treasury
-  const totalRevenue = transactions
+  // Strictly separates net sales revenue (sales - refunds) from operating expenses
+  const grossSalesRevenue = transactions
     .filter((t) => t.type === 'vente' || !t.type)
-    .reduce((sum, t) => sum + t.amount, 0);
+    .reduce((sum, t) => sum + Math.max(0, Number(t.amount) || 0), 0);
+
+  const totalRefunds = transactions
+    .filter((t) => t.type === 'remboursement')
+    .reduce((sum, t) => sum + Math.max(0, Number(t.amount) || 0), 0);
+
+  const totalRevenue = Math.max(0, grossSalesRevenue - totalRefunds);
 
   const totalExpenses = transactions
     .filter((t) => t.type === 'depense')
-    .reduce((sum, t) => sum + t.amount, 0);
+    .reduce((sum, t) => sum + Math.max(0, Number(t.amount) || 0), 0);
 
-  // Wave net balance (Sales in Wave minus Expenses paid from Wave)
-  const waveSales = transactions
-    .filter((t) => (t.type === 'vente' || !t.type) && t.paymentMethod === 'wave')
-    .reduce((sum, t) => sum + t.amount, 0);
-  const waveExpenses = transactions
-    .filter((t) => t.type === 'depense' && t.paymentMethod === 'wave')
-    .reduce((sum, t) => sum + t.amount, 0);
-  const waveTotal = waveSales - waveExpenses;
+  const sumTrxBy = (method: PaymentMethod, kind: 'vente' | 'depense' | 'remboursement') =>
+    transactions
+      .filter((t) => {
+        if (t.paymentMethod !== method) return false;
+        if (kind === 'vente') return t.type === 'vente' || !t.type;
+        return t.type === kind;
+      })
+      .reduce((sum, t) => sum + Math.max(0, Number(t.amount) || 0), 0);
 
-  // Orange Money net balance
-  const omSales = transactions
-    .filter((t) => (t.type === 'vente' || !t.type) && t.paymentMethod === 'orange_money')
-    .reduce((sum, t) => sum + t.amount, 0);
-  const omExpenses = transactions
-    .filter((t) => t.type === 'depense' && t.paymentMethod === 'orange_money')
-    .reduce((sum, t) => sum + t.amount, 0);
-  const orangeMoneyTotal = omSales - omExpenses;
-
-  // Cash net balance
-  const cashSales = transactions
-    .filter((t) => (t.type === 'vente' || !t.type) && t.paymentMethod === 'cash')
-    .reduce((sum, t) => sum + t.amount, 0);
-  const cashExpenses = transactions
-    .filter((t) => t.type === 'depense' && t.paymentMethod === 'cash')
-    .reduce((sum, t) => sum + t.amount, 0);
-  const cashTotal = cashSales - cashExpenses;
+  // Net balances per payment channel (Sales - Expenses - Refunds)
+  const waveTotal =
+    sumTrxBy('wave', 'vente') - sumTrxBy('wave', 'depense') - sumTrxBy('wave', 'remboursement');
+  const orangeMoneyTotal =
+    sumTrxBy('orange_money', 'vente') -
+    sumTrxBy('orange_money', 'depense') -
+    sumTrxBy('orange_money', 'remboursement');
+  const cashTotal =
+    sumTrxBy('cash', 'vente') - sumTrxBy('cash', 'depense') - sumTrxBy('cash', 'remboursement');
 
   const totalAvailableTreasury = waveTotal + orangeMoneyTotal + cashTotal;
   const estimatedNetProfit = totalRevenue - totalExpenses;
@@ -3864,6 +4260,373 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     ordersCount: orders.length,
     settledOrdersCount,
     pendingOrdersCount,
+  };
+
+  // DIAGNOSTIC & RÉCONCILIATION CAISSE <-> COMMANDES
+  const reconciliationReport = useMemo(
+    () => buildReconciliationReport(orders, transactions),
+    [orders, transactions]
+  );
+
+  const purgeOrphanTransactions = async (transactionIds: string[]): Promise<number> => {
+    const targetBoutiqueId =
+      currentBoutique?.id ||
+      currentUser?.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '');
+    const { effectiveRole, isOwnerOrAdmin } = resolveEffectiveBoutiqueAccess(targetBoutiqueId);
+    if (!isOwnerOrAdmin) {
+      throw new Error(
+        `PERMISSION_DENIED : Le rôle ${effectiveRole} n'est pas autorisé à supprimer des écritures comptables orphelines (Propriétaire / Administrateur requis).`
+      );
+    }
+
+    const allowedIds = new Set([
+      ...reconciliationReport.orphanTransactions.map((t) => t.id),
+      ...reconciliationReport.cancelledOrderTransactions.map((t) => t.id),
+    ]);
+    const safeIds = Array.from(new Set(transactionIds.filter((id) => allowedIds.has(id))));
+    if (safeIds.length === 0) return 0;
+
+    if (firebaseUser) {
+      await reconcileTransactionsBatchInFirestore({
+        boutiqueId: targetBoutiqueId,
+        transactionIdsToDelete: safeIds,
+      });
+    }
+
+    const delSet = new Set(safeIds);
+    setTransactions((prev) => prev.filter((t) => !delSet.has(t.id)));
+
+    const { dateTime: formattedDate } = formatLocalDateTime(new Date());
+    const log: AuditLog = {
+      id: `log-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: formattedDate,
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Nettoyage écritures orphelines',
+      details: `${safeIds.length} écriture(s) comptable(s) orpheline(s) ou liée(s) à des commandes annulées supprimée(s) lors de la réconciliation.`,
+      boutiqueId: targetBoutiqueId,
+    };
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+    saveAuditLogToFirestore(log).catch(() => {});
+
+    return safeIds.length;
+  };
+
+  const restoreOrderFromOrphanTransaction = async (transactionId: string): Promise<Order> => {
+    const targetBoutiqueId =
+      currentBoutique?.id ||
+      currentUser?.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '');
+    const { effectiveRole, isOwnerOrAdmin } = resolveEffectiveBoutiqueAccess(targetBoutiqueId);
+    if (!isOwnerOrAdmin) {
+      throw new Error(
+        `PERMISSION_DENIED : Le rôle ${effectiveRole} n'est pas autorisé à reconstruire une commande (Propriétaire / Administrateur requis).`
+      );
+    }
+
+    const primaryTrx = reconciliationReport.orphanTransactions.find(
+      (t) => t.id === transactionId && (t.type === 'vente' || !t.type)
+    );
+    if (!primaryTrx) {
+      throw new Error('Écriture de vente orpheline introuvable.');
+    }
+
+    // Regrouper les éventuelles tranches d'un même paiement mixte partageant la même facture ou orderId
+    const siblingLegs = reconciliationReport.orphanTransactions.filter((t) => {
+      if (t.type && t.type !== 'vente') return false;
+      if (t.id === primaryTrx.id) return true;
+      if (primaryTrx.invoiceNumber && t.invoiceNumber === primaryTrx.invoiceNumber) return true;
+      if (primaryTrx.orderId && t.orderId === primaryTrx.orderId) return true;
+      return false;
+    });
+
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const { dateTime: formattedDate } = formatLocalDateTime(now);
+    const maxInvoiceSeq = extractYearMaxSequence(
+      orders.map((o) => o.invoiceNumber),
+      'FAC',
+      currentYear
+    );
+    const invoiceNumber =
+      primaryTrx.invoiceNumber ||
+      `FAC-${currentYear}-${String(maxInvoiceSeq + 1).padStart(3, '0')}`;
+    const newOrderId = generateUniqueOrderId(targetBoutiqueId);
+
+    const rawSplits: PaymentSplit[] = siblingLegs.map((leg) => ({
+      method: leg.paymentMethod,
+      amount: Math.max(0, Math.round(Number(leg.amount) || 0)),
+    }));
+    const normalizedSplits = normalizePaymentSplits(rawSplits);
+    const totalAmount = normalizedSplits.reduce((acc, s) => acc + s.amount, 0);
+    const resolvedMethod = resolveOrderPaymentMethod(normalizedSplits, primaryTrx.paymentMethod);
+
+    const reconstructedItems: OrderItem[] = [
+      {
+        clothingId: 'reconstructed',
+        clothingName:
+          (primaryTrx.itemsSummary || '').trim() || `Vente caisse ${invoiceNumber}`,
+        category: 'autre',
+        size: 'Unique',
+        quantity: 1,
+        unitPrice: totalAmount,
+        subtotal: totalAmount,
+        imageUrl: resolveProductImage(undefined),
+      },
+    ];
+
+    const reconstructedOrder: Order = {
+      id: newOrderId,
+      invoiceNumber,
+      clientName: (primaryTrx.clientName || 'Client Comptoir').trim(),
+      clientPhone: primaryTrx.clientPhone || '',
+      deliveryAddress: primaryTrx.deliveryDriverName ? currentBoutique.city || 'Livraison' : 'Retrait en boutique',
+      isDelivery: Boolean(primaryTrx.deliveryDriverName),
+      ...(primaryTrx.deliveryDriverName ? { deliveryDriverName: primaryTrx.deliveryDriverName } : {}),
+      items: reconstructedItems,
+      subtotalAmount: totalAmount,
+      totalAmount,
+      paymentMethod: resolvedMethod,
+      payments: normalizedSplits,
+      paymentStatus: 'solde',
+      status: 'livre_paye',
+      createdAt: primaryTrx.timestamp || formattedDate,
+      deliveredAt: primaryTrx.timestamp || formattedDate,
+      createdBySellerId: currentUser.id,
+      createdBySellerName: primaryTrx.sellerName || currentUser.name,
+      notes: 'Commande reconstruite depuis écriture de caisse orpheline',
+      ...(primaryTrx.cashSessionId ? { cashSessionId: primaryTrx.cashSessionId } : {}),
+      isModified: true,
+      updatedAt: formattedDate,
+      updatedBy: currentUser.name,
+      boutiqueId: targetBoutiqueId,
+    };
+
+    const updatedTrxs: Transaction[] = siblingLegs.map((leg) => ({
+      ...leg,
+      orderId: newOrderId,
+      invoiceNumber,
+      boutiqueId: targetBoutiqueId,
+    }));
+
+    if (firebaseUser) {
+      await reconcileTransactionsBatchInFirestore({
+        boutiqueId: targetBoutiqueId,
+        ordersToCreate: [reconstructedOrder],
+        transactionsToCreate: updatedTrxs,
+      });
+    }
+
+    const updatedTrxMap = new Map(updatedTrxs.map((t) => [t.id, t]));
+    setOrders((prev) => [reconstructedOrder, ...prev]);
+    setTransactions((prev) => prev.map((t) => updatedTrxMap.get(t.id) || t));
+
+    const log: AuditLog = {
+      id: `log-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: formattedDate,
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Reconstruction commande orpheline',
+      details: `Commande ${invoiceNumber} (${reconstructedOrder.clientName}, ${totalAmount.toLocaleString('fr-FR')} F) reconstruite et rattachée à ${updatedTrxs.length} écriture(s) de caisse.`,
+      boutiqueId: targetBoutiqueId,
+    };
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+    saveAuditLogToFirestore(log).catch(() => {});
+
+    return reconstructedOrder;
+  };
+
+  const syncMissingOrderTransactions = async (orderIds: string[]): Promise<number> => {
+    const targetBoutiqueId =
+      currentBoutique?.id ||
+      currentUser?.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '');
+    const { effectiveRole, isOwnerOrAdmin } = resolveEffectiveBoutiqueAccess(targetBoutiqueId);
+    if (!isOwnerOrAdmin) {
+      throw new Error(
+        `PERMISSION_DENIED : Le rôle ${effectiveRole} n'est pas autorisé à synchroniser des écritures manquantes (Propriétaire / Administrateur requis).`
+      );
+    }
+
+    const missingSet = new Set(orderIds);
+    const targetOrders = reconciliationReport.settledOrdersWithoutTransaction.filter((o) =>
+      missingSet.has(o.id)
+    );
+    if (targetOrders.length === 0) return 0;
+
+    const { dateTime: formattedDate } = formatLocalDateTime(new Date());
+    const transactionsToCreate: Transaction[] = [];
+    const baseTs = Date.now();
+
+    targetOrders.forEach((ord, orderIdx) => {
+      const splits = getOrderPaymentSplits(ord);
+      const isSplit = splits.length > 1;
+      const splitTag = isSplit ? ` [Paiement mixte: ${formatPaymentSplitsSummary(splits)}]` : '';
+      const itemsSummary =
+        ord.items.map((i) => `${i.quantity}x ${i.clothingName} (${i.size})`).join(', ') + splitTag;
+      const ts = ord.deliveredAt || ord.createdAt || formattedDate;
+      const sessionId = ord.cashSessionId || activeCashSession?.id;
+
+      splits.forEach((leg, legIdx) => {
+        transactionsToCreate.push({
+          id: `TRX-${baseTs + orderIdx * 10 + legIdx + 1}`,
+          orderId: ord.id,
+          invoiceNumber: ord.invoiceNumber,
+          amount: leg.amount,
+          paymentMethod: leg.method,
+          clientName: ord.clientName,
+          clientPhone: ord.clientPhone,
+          ...(ord.deliveryDriverName ? { deliveryDriverName: ord.deliveryDriverName } : {}),
+          sellerName: ord.createdBySellerName || currentUser.name,
+          timestamp: ts,
+          itemsSummary,
+          type: 'vente',
+          ...(sessionId ? { cashSessionId: sessionId } : {}),
+          isSplitPart: isSplit,
+          boutiqueId: targetBoutiqueId,
+        });
+      });
+    });
+
+    if (firebaseUser) {
+      await reconcileTransactionsBatchInFirestore({
+        boutiqueId: targetBoutiqueId,
+        transactionsToCreate,
+      });
+    }
+
+    setTransactions((prev) => [...transactionsToCreate, ...prev]);
+
+    const log: AuditLog = {
+      id: `log-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: formattedDate,
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Synchronisation caisse manquante',
+      details: `${transactionsToCreate.length} écriture(s) de caisse créée(s) pour ${targetOrders.length} commande(s) soldée(s) sans transaction.`,
+      boutiqueId: targetBoutiqueId,
+    };
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+    saveAuditLogToFirestore(log).catch(() => {});
+
+    return transactionsToCreate.length;
+  };
+
+  // DIAGNOSTIC & CORRECTION AUTOMATIQUE INVENTAIRE (STOCKS <-> VENTES <-> RETOURS)
+  const inventoryDiagnosticReport = useMemo(
+    () => buildInventoryDiagnosticReport(clothes, orders, stockMovements),
+    [clothes, orders, stockMovements]
+  );
+
+  const autoFixInventoryDivergences = async (options?: {
+    targetClothingIds?: string[];
+    alignMode?: 'align_ledger_to_physical' | 'align_physical_to_ledger';
+  }): Promise<{
+    fixedArticlesCount: number;
+    fixedSizesCount: number;
+    createdMovementsCount: number;
+  }> => {
+    const targetBoutiqueId =
+      currentBoutique?.id ||
+      currentUser?.boutiqueId ||
+      (boutiques.length > 0 ? boutiques[0].id : '');
+    if (!targetBoutiqueId) {
+      throw new Error("Aucune boutique active sélectionnée pour lancer la correction.");
+    }
+
+    const { effectiveRole, isOwnerOrAdmin } = resolveEffectiveBoutiqueAccess(targetBoutiqueId);
+    if (
+      !isOwnerOrAdmin &&
+      !hasPermission('inventory.adjust') &&
+      !hasPermission('inventory.receive')
+    ) {
+      throw new Error(
+        `PERMISSION_DENIED : Le rôle ${effectiveRole} n'est pas autorisé à corriger automatiquement les divergences d'inventaire.`
+      );
+    }
+
+    const { dateTime: formattedDate } = formatLocalDateTime(new Date());
+    const plan = buildInventoryAutoFixPlan({
+      clothes,
+      stockMovements,
+      report: inventoryDiagnosticReport,
+      boutiqueId: targetBoutiqueId,
+      actorName: currentUser.name,
+      timestamp: formattedDate,
+      targetClothingIds: options?.targetClothingIds,
+      alignMode: options?.alignMode || 'align_ledger_to_physical',
+    });
+
+    if (plan.clothesUpdates.length === 0 && plan.stockMovementsToCreate.length === 0) {
+      return {
+        fixedArticlesCount: 0,
+        fixedSizesCount: 0,
+        createdMovementsCount: 0,
+      };
+    }
+
+    if (firebaseUser) {
+      await applyInventoryDiagnosticFixInFirestore({
+        boutiqueId: targetBoutiqueId,
+        clothesUpdates: plan.clothesUpdates,
+        stockMovementsToCreate: plan.stockMovementsToCreate,
+      });
+    }
+
+    if (plan.clothesUpdates.length > 0) {
+      const updateMap = new Map(plan.clothesUpdates.map((u) => [u.id, u]));
+      setClothes((prev) => {
+        const updated = prev.map((c) => {
+          const patch = updateMap.get(c.id);
+          if (!patch) return c;
+          const next: ClothingItem = {
+            ...c,
+            stock: patch.stock,
+            sizes: patch.sizes,
+          };
+          if (patch.clearSizeStock) {
+            delete next.sizeStock;
+          } else if (patch.sizeStock) {
+            next.sizeStock = patch.sizeStock;
+          }
+          return next;
+        });
+        try {
+          localStorage.setItem(
+            `modaflow_custom_clothes_${targetBoutiqueId}`,
+            JSON.stringify(updated)
+          );
+        } catch {}
+        return updated;
+      });
+    }
+
+    if (plan.stockMovementsToCreate.length > 0) {
+      const createdIds = new Set(plan.stockMovementsToCreate.map((m) => m.id));
+      setStockMovements((prev) => [
+        ...plan.stockMovementsToCreate,
+        ...prev.filter((m) => !createdIds.has(m.id)),
+      ]);
+    }
+
+    const log: AuditLog = {
+      id: `log-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: formattedDate,
+      actorName: currentUser.name,
+      role: currentUser.role,
+      action: 'Correction automatique inventaire',
+      details: `${plan.fixedArticlesCount} article(s) vérifié(s)/corrigé(s) · ${plan.fixedSizesCount} répartition(s) par taille alignée(s) · ${plan.createdMovementsCount} mouvement(s) de stock enregistré(s) (mode: ${options?.alignMode === 'align_physical_to_ledger' ? 'alignement physique sur mouvements' : 'synchronisation grand livre'}).`,
+      boutiqueId: targetBoutiqueId,
+    };
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+    saveAuditLogToFirestore(log).catch(() => {});
+
+    return {
+      fixedArticlesCount: plan.fixedArticlesCount,
+      fixedSizesCount: plan.fixedSizesCount,
+      createdMovementsCount: plan.createdMovementsCount,
+    };
   };
 
   // --------------------------------------------------------------------------
@@ -3894,9 +4657,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const sanitizedFund = Math.max(0, Math.round(Number(data.openingCashFund) || 0));
     const now = new Date();
+    const currentYear = now.getFullYear();
     const { date: dateStr, dateTime: openedAt } = formatLocalDateTime(now);
-    const seq = String(cashSessions.length + 1).padStart(3, '0');
-    const sessionNumber = `CS-${now.getFullYear()}-${seq}`;
+    const maxSessionSeq = extractYearMaxSequence(
+      cashSessions.map((s) => s.sessionNumber),
+      'CS',
+      currentYear
+    );
+    const seq = String(maxSessionSeq + 1).padStart(3, '0');
+    const sessionNumber = `CS-${currentYear}-${seq}`;
 
     const newSession: CashRegisterSession = {
       id: `csess-${Date.now()}`,
@@ -3966,9 +4735,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const now = new Date();
+    const currentYear = now.getFullYear();
     const { date: dateStr, dateTime: closedAt } = formatLocalDateTime(now);
-    const seq = String(cashRegisterClosings.length + 1).padStart(3, '0');
-    const closingNumber = `Z-${now.getFullYear()}-${seq}`;
+    const maxClosingSeq = extractYearMaxSequence(
+      cashRegisterClosings.map((c) => c.closingNumber),
+      'Z',
+      currentYear
+    );
+    const seq = String(maxClosingSeq + 1).padStart(3, '0');
+    const closingNumber = `Z-${currentYear}-${seq}`;
     const closingId = `clos-${Date.now()}`;
     const status: 'equilibre' | 'excedent' | 'manquant' =
       cashDifference === 0 ? 'equilibre' : cashDifference > 0 ? 'excedent' : 'manquant';
@@ -4057,9 +4832,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     closingData: Omit<CashRegisterClosing, 'id' | 'closingNumber' | 'closedAt' | 'closedByUserId' | 'closedByUserName' | 'closedByUserRole'>
   ): Promise<CashRegisterClosing> => {
     const now = new Date();
+    const currentYear = now.getFullYear();
     const { dateTime: closedAt } = formatLocalDateTime(now);
-    const seq = String(cashRegisterClosings.length + 1).padStart(3, '0');
-    const closingNumber = `Z-${now.getFullYear()}-${seq}`;
+    const maxClosingSeq = extractYearMaxSequence(
+      cashRegisterClosings.map((c) => c.closingNumber),
+      'Z',
+      currentYear
+    );
+    const seq = String(maxClosingSeq + 1).padStart(3, '0');
+    const closingNumber = `Z-${currentYear}-${seq}`;
 
     const newClosing: CashRegisterClosing = {
       ...closingData,
@@ -5349,6 +6130,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         activeTab,
         setActiveTab,
         clothes,
+        stockMovements,
+        inventoryDiagnosticReport,
+        autoFixInventoryDivergences,
         customCategories,
         availableCategories,
         addCustomCategory,
@@ -5377,6 +6161,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         deleteClient,
         transactions,
         financialStats,
+        reconciliationReport,
+        purgeOrphanTransactions,
+        restoreOrderFromOrphanTransaction,
+        syncMissingOrderTransactions,
         addExpense,
         deleteExpense,
         cashSessions,

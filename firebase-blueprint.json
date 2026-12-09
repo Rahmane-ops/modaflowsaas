@@ -45,6 +45,31 @@
       },
       "required": ["id", "sku", "name", "category", "price", "stock"]
     },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Immutable inventory stock movement entry linked to sales, returns, adjustments, or diagnostic fixes",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "boutiqueId": { "type": "string", "maxLength": 128 },
+        "clothingId": { "type": "string", "maxLength": 128 },
+        "clothingName": { "type": "string", "maxLength": 150 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "enum": ["initial_stock", "sale_deduction", "order_return", "order_modification", "order_cancellation", "order_deletion_restock", "manual_adjustment", "diagnostic_correction"] },
+        "quantityDelta": { "type": "number" },
+        "size": { "type": "string", "maxLength": 40 },
+        "sizeDeltas": { "type": "object" },
+        "previousStock": { "type": "number" },
+        "newStock": { "type": "number" },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "invoiceNumber": { "type": "string", "maxLength": 64 },
+        "returnId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 400 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "timestamp": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "boutiqueId", "clothingId", "type", "quantityDelta", "timestamp"]
+    },
     "Order": {
       "title": "Order",
       "description": "Order records for store sales and deliveries",
@@ -384,6 +409,10 @@
     "/inventory/{itemId}": {
       "schema": { "$ref": "#/entities/ClothingItem" },
       "description": "Inventory clothing items, stock levels and article catalog"
+    },
+    "/stock_movements/{movementId}": {
+      "schema": { "$ref": "#/entities/StockMovement" },
+      "description": "Boutique-scoped stock movements ledger for sales, returns, adjustments and reconciliation"
     },
     "/orders/{orderId}": {
       "schema": { "$ref": "#/entities/Order" },

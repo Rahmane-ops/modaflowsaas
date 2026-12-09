@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useStore } from '../context/StoreContext';
 import { 
   Plus, 
@@ -11,9 +11,16 @@ import {
   X,
   Hash,
   Boxes,
-  Trash2
+  Trash2,
+  ShieldCheck,
+  ShieldAlert,
+  Wrench,
+  ChevronDown,
+  ChevronRight,
+  RefreshCw,
+  ArrowRightLeft,
 } from 'lucide-react';
-import { ClothingCategory, ClothingItem } from '../types';
+import { ClothingCategory, ClothingItem, StockMovementType } from '../types';
 import {
   DEFAULT_PRODUCT_IMAGE,
   formatCategoryLabel,
@@ -21,6 +28,18 @@ import {
   normalizeCategorySlug,
   resolveProductImage,
 } from '../utils/categoryUtils';
+import { ArticleDiagnosticRow } from '../utils/inventoryDiagnosticUtils';
+
+const MOVEMENT_TYPE_LABELS: Record<StockMovementType, string> = {
+  initial_stock: 'Stock initial',
+  manual_adjustment: 'Ajustement manuel',
+  sale_deduction: 'Vente',
+  order_modification: 'Modif. commande',
+  order_return: 'Retour client',
+  order_cancellation: 'Annulation vente',
+  order_deletion_restock: 'Suppression vente',
+  diagnostic_correction: 'Correction diagnostic',
+};
 
 interface InventoryViewProps {
   onOpenNewProduct: () => void;
@@ -29,6 +48,9 @@ interface InventoryViewProps {
 export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }) => {
   const {
     clothes,
+    stockMovements,
+    inventoryDiagnosticReport,
+    autoFixInventoryDivergences,
     availableCategories,
     adjustStock,
     updateClothingItem,
@@ -43,6 +65,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
   const [selectedCategory, setSelectedCategory] = useState<ClothingCategory>('tous');
   const [editingStockId, setEditingStockId] = useState<string | null>(null);
   const [customStockValue, setCustomStockValue] = useState<number>(0);
+
+  // Diagnostic inventory state
+  const [showDiagnosticPanel, setShowDiagnosticPanel] = useState(false);
+  const [diagFilter, setDiagFilter] = useState<'all' | 'anomalies' | 'ok'>('anomalies');
+  const [diagSearch, setDiagSearch] = useState('');
+  const [expandedDiagIds, setExpandedDiagIds] = useState<Record<string, boolean>>({});
+  const [isAutoFixing, setIsAutoFixing] = useState(false);
+  const [fixingClothingId, setFixingClothingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (
@@ -252,6 +282,75 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
     }
   };
 
+  const filteredDiagRows = useMemo(() => {
+    return inventoryDiagnosticReport.rows.filter((row) => {
+      if (diagFilter === 'anomalies' && row.status === 'ok') return false;
+      if (diagFilter === 'ok' && row.status !== 'ok') return false;
+      if (diagSearch.trim()) {
+        const q = diagSearch.toLowerCase();
+        return (
+          row.clothingName.toLowerCase().includes(q) ||
+          row.sku.toLowerCase().includes(q) ||
+          row.category.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [inventoryDiagnosticReport.rows, diagFilter, diagSearch]);
+
+  const toggleDiagExpand = (clothingId: string) => {
+    setExpandedDiagIds((prev) => ({
+      ...prev,
+      [clothingId]: !prev[clothingId],
+    }));
+  };
+
+  const handleAutoFixAll = async () => {
+    if (!canAdjustStock || isAutoFixing) return;
+    setIsAutoFixing(true);
+    try {
+      const res = await autoFixInventoryDivergences({
+        alignMode: 'align_ledger_to_physical',
+      });
+      if (res.fixedArticlesCount === 0 && res.createdMovementsCount === 0) {
+        showToast('success', 'Aucune divergence résiduelle à corriger : inventaire déjà aligné.');
+      } else {
+        showToast(
+          'success',
+          `Correction terminée : ${res.fixedArticlesCount} article(s) traité(s), ${res.fixedSizesCount} répartition(s) taille alignée(s) et ${res.createdMovementsCount} mouvement(s) enregistré(s).`
+        );
+      }
+    } catch (err: any) {
+      showToast('error', err?.message || 'Impossible d’appliquer la correction automatique.');
+    } finally {
+      setIsAutoFixing(false);
+    }
+  };
+
+  const handleAutoFixArticle = async (
+    row: ArticleDiagnosticRow,
+    alignMode: 'align_ledger_to_physical' | 'align_physical_to_ledger' = 'align_ledger_to_physical'
+  ) => {
+    if (!canAdjustStock || fixingClothingId || isAutoFixing) return;
+    setFixingClothingId(row.clothingId);
+    try {
+      const res = await autoFixInventoryDivergences({
+        targetClothingIds: [row.clothingId],
+        alignMode,
+      });
+      showToast(
+        'success',
+        `« ${row.clothingName} » corrigé (${res.createdMovementsCount} mouvement(s) créé(s)${
+          res.fixedSizesCount > 0 ? ', tailles alignées' : ''
+        }).`
+      );
+    } catch (err: any) {
+      showToast('error', err?.message || `Échec de correction pour « ${row.clothingName} ».`);
+    } finally {
+      setFixingClothingId(null);
+    }
+  };
+
   return (
     <div className="pb-24 lg:pb-12 space-y-6">
       {/* Feedback Toast */}
@@ -292,16 +391,51 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
           </p>
         </div>
 
-        {/* Level 2 : Bouton Nouveau vêtement masqué si l'utilisateur n'a pas products.create */}
-        {canCreate && (
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
           <button
-            onClick={onOpenNewProduct}
-            className="self-start sm:self-auto flex items-center gap-2 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold shadow-xs transition-all active:scale-98 cursor-pointer"
+            type="button"
+            onClick={() => {
+              setShowDiagnosticPanel((prev) => {
+                const next = !prev;
+                if (next && !inventoryDiagnosticReport.hasDiscrepancy) {
+                  setDiagFilter('all');
+                } else if (next && inventoryDiagnosticReport.hasDiscrepancy) {
+                  setDiagFilter('anomalies');
+                }
+                return next;
+              });
+            }}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+              inventoryDiagnosticReport.hasDiscrepancy
+                ? 'bg-rose-50 border-rose-200 text-rose-800 hover:bg-rose-100'
+                : showDiagnosticPanel
+                ? 'bg-slate-900 border-slate-900 text-white'
+                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+            }`}
           >
-            <Plus className="w-4 h-4" />
-            <span>Nouveau vêtement</span>
+            {inventoryDiagnosticReport.hasDiscrepancy ? (
+              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+            ) : (
+              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+            )}
+            <span>
+              {inventoryDiagnosticReport.hasDiscrepancy
+                ? `Diagnostic stock (${inventoryDiagnosticReport.affectedArticlesCount})`
+                : 'Diagnostic stock'}
+            </span>
           </button>
-        )}
+
+          {/* Level 2 : Bouton Nouveau vêtement masqué si l'utilisateur n'a pas products.create */}
+          {canCreate && (
+            <button
+              onClick={onOpenNewProduct}
+              className="flex items-center gap-2 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold shadow-xs transition-all active:scale-98 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Nouveau vêtement</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* KPI Cards */}
@@ -363,7 +497,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
 
       {/* Low stock alert banner */}
       {lowStockItems.length > 0 && (
-        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-start gap-3">
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-3">
           <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
           <div className="text-xs">
             <p className="font-bold text-amber-900">
@@ -376,6 +510,473 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onOpenNewProduct }
             </p>
           </div>
         </div>
+      )}
+
+      {/* Diagnostic Discrepancy Alert Strip (when panel collapsed) */}
+      {inventoryDiagnosticReport.hasDiscrepancy && !showDiagnosticPanel && (
+        <div className="p-4 rounded-xl bg-rose-50/80 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 text-xs">
+            <ShieldAlert className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-rose-900">
+                Divergences détectées sur {inventoryDiagnosticReport.affectedArticlesCount} article(s) ({inventoryDiagnosticReport.totalAnomaliesCount} anomalie(s))
+              </p>
+              <p className="text-rose-800 mt-0.5">
+                Écarts relevés entre mouvements de stock, ventes validées, retours clients ou répartition par tailles.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setDiagFilter('anomalies');
+                setShowDiagnosticPanel(true);
+              }}
+              className="px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-800 hover:bg-rose-100 text-xs font-semibold cursor-pointer"
+            >
+              Voir le rapport
+            </button>
+            {canAdjustStock && (
+              <button
+                type="button"
+                disabled={isAutoFixing}
+                onClick={handleAutoFixAll}
+                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                <span>{isAutoFixing ? 'Correction...' : 'Corriger tout'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Full Inventory Diagnostic Report Panel */}
+      {showDiagnosticPanel && (
+        <section
+          aria-label="Rapport de diagnostic inventaire"
+          className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-2xs"
+        >
+          {/* Panel Header */}
+          <div className="px-4 py-4 sm:px-5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div
+                className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${
+                  inventoryDiagnosticReport.hasDiscrepancy
+                    ? 'bg-rose-50 border-rose-200 text-rose-600'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-600'
+                }`}
+              >
+                {inventoryDiagnosticReport.hasDiscrepancy ? (
+                  <ShieldAlert className="w-4 h-4" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4" />
+                )}
+              </div>
+              <div>
+                <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                  Rapport de diagnostic &amp; cohérence inventaire
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Vérification croisée en temps réel : stock catalogue &amp; tailles ↔ ventes validées ↔ retours clients ↔ mouvements de stock.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {inventoryDiagnosticReport.hasDiscrepancy && canAdjustStock ? (
+                <button
+                  type="button"
+                  disabled={isAutoFixing || Boolean(fixingClothingId)}
+                  onClick={handleAutoFixAll}
+                  className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isAutoFixing ? 'animate-spin' : ''}`} />
+                  <span>
+                    {isAutoFixing
+                      ? 'Correction en cours...'
+                      : `Corriger automatiquement (${inventoryDiagnosticReport.affectedArticlesCount})`}
+                  </span>
+                </button>
+              ) : !inventoryDiagnosticReport.hasDiscrepancy ? (
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Cohérence 100% vérifiée
+                </span>
+              ) : null}
+
+              <button
+                type="button"
+                onClick={() => setShowDiagnosticPanel(false)}
+                className="px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Fermer
+              </button>
+            </div>
+          </div>
+
+          {/* Summary KPI Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 border-b border-slate-200 bg-slate-50/60">
+            <div className="p-3.5 sm:px-4">
+              <p className="text-[11px] font-medium text-slate-600">Articles contrôlés</p>
+              <p className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                {inventoryDiagnosticReport.checkedArticlesCount}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
+                {inventoryDiagnosticReport.healthyArticlesCount} conforme(s)
+              </p>
+            </div>
+            <div className="p-3.5 sm:px-4">
+              <p className="text-[11px] font-medium text-slate-600">Ventes validées</p>
+              <p className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                {inventoryDiagnosticReport.validatedSalesItemsCount}{' '}
+                <span className="text-xs font-sans font-normal text-slate-500">pcs</span>
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Commandes soldées &amp; livrées
+              </p>
+            </div>
+            <div className="p-3.5 sm:px-4">
+              <p className="text-[11px] font-medium text-slate-600">Retours articles</p>
+              <p className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                {inventoryDiagnosticReport.returnedItemsCount}{' '}
+                <span className="text-xs font-sans font-normal text-slate-500">pcs</span>
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Réintégrations enregistrées
+              </p>
+            </div>
+            <div className="p-3.5 sm:px-4">
+              <p className="text-[11px] font-medium text-slate-600">Mouvements tracés</p>
+              <p className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                {inventoryDiagnosticReport.recordedMovementsCount}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Entrées, sorties &amp; ajustements
+              </p>
+            </div>
+            <div className="p-3.5 sm:px-4 col-span-2 lg:col-span-1">
+              <p className="text-[11px] font-medium text-slate-600">Divergences détectées</p>
+              <p
+                className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${
+                  inventoryDiagnosticReport.totalAnomaliesCount > 0
+                    ? 'text-rose-700'
+                    : 'text-emerald-700'
+                }`}
+              >
+                {inventoryDiagnosticReport.totalAnomaliesCount}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
+                {inventoryDiagnosticReport.sizeMismatchesCount} taille(s) ·{' '}
+                {inventoryDiagnosticReport.saleReturnMismatchesCount} vente/retour ·{' '}
+                {inventoryDiagnosticReport.ledgerMismatchesCount} solde(s)
+              </p>
+            </div>
+          </div>
+
+          {/* Filter & Search Bar */}
+          <div className="px-4 py-3 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="inline-flex items-center p-1 bg-slate-100 rounded-lg border border-slate-200 self-start">
+              <button
+                type="button"
+                onClick={() => setDiagFilter('anomalies')}
+                className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                  diagFilter === 'anomalies'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Divergences ({inventoryDiagnosticReport.affectedArticlesCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setDiagFilter('all')}
+                className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                  diagFilter === 'all'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Tous ({inventoryDiagnosticReport.checkedArticlesCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setDiagFilter('ok')}
+                className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                  diagFilter === 'ok'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Conformes ({inventoryDiagnosticReport.healthyArticlesCount})
+              </button>
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={diagSearch}
+                onChange={(e) => setDiagSearch(e.target.value)}
+                placeholder="Filtrer un article ou SKU..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+              />
+            </div>
+          </div>
+
+          {/* Diagnostic Matrix Table */}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="bg-slate-50 text-slate-500 uppercase tracking-wider text-[10px] font-bold border-b border-slate-200">
+                  <th className="py-2.5 px-4">Article</th>
+                  <th className="py-2.5 px-3 text-right">Stock actuel</th>
+                  <th className="py-2.5 px-3 text-right">Ventes validées</th>
+                  <th className="py-2.5 px-3 text-right">Retours</th>
+                  <th className="py-2.5 px-3 text-right">Mouvements (E / S / Solde)</th>
+                  <th className="py-2.5 px-3">Diagnostic</th>
+                  {canAdjustStock && <th className="py-2.5 px-4 text-right">Correction</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredDiagRows.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={canAdjustStock ? 7 : 6}
+                      className="py-8 px-4 text-center text-xs text-slate-500"
+                    >
+                      {diagFilter === 'anomalies' && !inventoryDiagnosticReport.hasDiscrepancy
+                        ? 'Aucune divergence détectée : tous les stocks, ventes validées, retours et mouvements sont parfaitement cohérents.'
+                        : 'Aucun article trouvé pour ce filtre.'}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredDiagRows.map((row) => {
+                    const isExpanded = Boolean(expandedDiagIds[row.clothingId]);
+                    const articleMovements = stockMovements
+                      .filter((m) => m.clothingId === row.clothingId)
+                      .slice(0, 6);
+                    const isRowFixing = fixingClothingId === row.clothingId;
+                    const canAlignPhysicalToLedger =
+                      row.hasInitialStockMovement &&
+                      row.ledgerGap !== 0 &&
+                      row.expectedStockAfterSync >= 0;
+
+                    return (
+                      <React.Fragment key={row.clothingId}>
+                        <tr className="hover:bg-slate-50/70 transition-colors">
+                          <td className="py-2.5 px-4">
+                            <button
+                              type="button"
+                              onClick={() => toggleDiagExpand(row.clothingId)}
+                              className="flex items-start gap-2 text-left cursor-pointer group"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-slate-400 mt-0.5 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-400 mt-0.5 shrink-0" />
+                              )}
+                              <div>
+                                <p className="font-semibold text-slate-900 group-hover:text-blue-700">
+                                  {row.clothingName}
+                                </p>
+                                <p className="text-[10px] font-mono text-slate-400">
+                                  {row.sku} · {formatCategoryLabel(row.category, availableCategories)}
+                                </p>
+                              </div>
+                            </button>
+                          </td>
+
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                            <span className="font-bold text-slate-900">{row.recordedStock}</span>
+                            {row.hasSizes && (
+                              <span
+                                className={`block text-[10px] ${
+                                  row.sizeGap !== 0 ? 'text-rose-600 font-semibold' : 'text-slate-500'
+                                }`}
+                              >
+                                Tailles : {row.sizeStockTotal}
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                            <span>{row.validatedSoldQty}</span>
+                            {row.pendingReservedQty > 0 && (
+                              <span className="block text-[10px] text-amber-700">
+                                +{row.pendingReservedQty} en cours
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                            {row.totalReturnedQty}
+                          </td>
+
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                            <span className="text-emerald-700">+{row.movementsInQty}</span>
+                            <span className="text-slate-400"> / </span>
+                            <span className="text-rose-700">-{row.movementsOutQty}</span>
+                            <span className="text-slate-400"> = </span>
+                            <span className="font-bold text-slate-900">{row.movementsNetStock}</span>
+                            <span className="block text-[10px] text-slate-400">
+                              {row.movementsCount} mvt(s)
+                            </span>
+                          </td>
+
+                          <td className="py-2.5 px-3">
+                            {row.status === 'ok' ? (
+                              <span className="text-xs font-semibold text-emerald-700">
+                                Conforme
+                              </span>
+                            ) : (
+                              <div>
+                                <span
+                                  className={`text-xs font-semibold ${
+                                    row.status === 'critical' ? 'text-rose-700' : 'text-amber-700'
+                                  }`}
+                                >
+                                  {row.anomalies.length} anomalie(s)
+                                  {row.ledgerGap !== 0
+                                    ? ` · Écart ${row.ledgerGap > 0 ? '+' : ''}${row.ledgerGap}`
+                                    : ''}
+                                </span>
+                                <p className="text-[11px] text-slate-600 line-clamp-1 mt-0.5">
+                                  {row.anomalies[0]?.title}
+                                </p>
+                              </div>
+                            )}
+                          </td>
+
+                          {canAdjustStock && (
+                            <td className="py-2.5 px-4 text-right">
+                              {row.status !== 'ok' ? (
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isAutoFixing || isRowFixing}
+                                    onClick={() =>
+                                      handleAutoFixArticle(row, 'align_ledger_to_physical')
+                                    }
+                                    className="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                                    title="Synchroniser les mouvements et aligner le stock avec les tailles"
+                                  >
+                                    {isRowFixing ? '...' : 'Corriger'}
+                                  </button>
+                                  {canAlignPhysicalToLedger && (
+                                    <button
+                                      type="button"
+                                      disabled={isAutoFixing || isRowFixing}
+                                      onClick={() =>
+                                        handleAutoFixArticle(row, 'align_physical_to_ledger')
+                                      }
+                                      className="px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                      title={`Mettre le stock physique à ${row.expectedStockAfterSync} pièce(s) selon le solde des mouvements`}
+                                    >
+                                      <ArrowRightLeft className="w-3 h-3" />
+                                      <span className="font-mono tabular-nums">
+                                        → {row.expectedStockAfterSync}
+                                      </span>
+                                    </button>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">—</span>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+
+                        {isExpanded && (
+                          <tr className="bg-slate-50/70">
+                            <td colSpan={canAdjustStock ? 7 : 6} className="px-6 py-3 border-t border-slate-200">
+                              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                                <div>
+                                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                                    Détail des contrôles ({row.anomalies.length})
+                                  </p>
+                                  {row.anomalies.length === 0 ? (
+                                    <p className="text-slate-600">
+                                      Toutes les vérifications sont validées pour cet article.
+                                    </p>
+                                  ) : (
+                                    <ul className="space-y-1.5">
+                                      {row.anomalies.map((anom) => (
+                                        <li
+                                          key={anom.id}
+                                          className="py-1.5 px-2.5 rounded-lg bg-white border border-slate-200"
+                                        >
+                                          <p
+                                            className={`font-semibold ${
+                                              anom.severity === 'critical'
+                                                ? 'text-rose-700'
+                                                : 'text-amber-700'
+                                            }`}
+                                          >
+                                            {anom.title}
+                                          </p>
+                                          <p className="text-[11px] text-slate-600 mt-0.5">
+                                            {anom.description}
+                                          </p>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  )}
+                                </div>
+
+                                <div>
+                                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                                    Derniers mouvements enregistrés ({articleMovements.length})
+                                  </p>
+                                  {articleMovements.length === 0 ? (
+                                    <p className="text-slate-500">
+                                      Aucun mouvement enregistré dans le grand livre pour cet article.
+                                    </p>
+                                  ) : (
+                                    <div className="divide-y divide-slate-200 rounded-lg bg-white border border-slate-200">
+                                      {articleMovements.map((mov) => (
+                                        <div
+                                          key={mov.id}
+                                          className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                                        >
+                                          <div className="min-w-0">
+                                            <p className="font-semibold text-slate-800 truncate">
+                                              {MOVEMENT_TYPE_LABELS[mov.type]}
+                                              {mov.invoiceNumber ? ` · ${mov.invoiceNumber}` : ''}
+                                            </p>
+                                            <p className="text-slate-500 truncate">
+                                              {mov.timestamp} · {mov.actorName}
+                                            </p>
+                                          </div>
+                                          <span
+                                            className={`font-mono tabular-nums font-bold shrink-0 ${
+                                              mov.quantityDelta >= 0
+                                                ? 'text-emerald-700'
+                                                : 'text-rose-700'
+                                            }`}
+                                          >
+                                            {mov.quantityDelta > 0
+                                              ? `+${mov.quantityDelta}`
+                                              : mov.quantityDelta}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
 
       {/* Inventory Table with Fast Controls */}

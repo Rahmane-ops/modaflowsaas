@@ -21,7 +21,12 @@ import {
   LockOpen,
   Eye,
   AlertTriangle,
-  Layers
+  Layers,
+  ShieldCheck,
+  RefreshCw,
+  Trash2,
+  RotateCcw,
+  Loader2,
 } from 'lucide-react';
 import { CashRegisterClosing, Order, PaymentMethod, Transaction } from '../types';
 import { useStore } from '../context/StoreContext';
@@ -53,18 +58,125 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
     orders,
     currentBoutique,
     currentUser,
+    storeMembers,
+    isSuperAdmin,
     hasPermission,
     activeCashSession,
     activeSessionSummary,
     cashRegisterClosings,
+    reconciliationReport,
+    purgeOrphanTransactions,
+    restoreOrderFromOrphanTransaction,
+    syncMissingOrderTransactions,
   } = useStore();
 
   const [paymentFilter, setPaymentFilter] = useState<'all' | PaymentMethod>('all');
-  const [typeFilter, setTypeFilter] = useState<'all' | 'vente' | 'depense'>('all');
+  const [typeFilter, setTypeFilter] = useState<'all' | 'vente' | 'remboursement' | 'depense'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [reportDate, setReportDate] = useState<string>(() => new Date().toISOString().substring(0, 10));
   const [pdfNotice, setPdfNotice] = useState<string | null>(null);
   const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
+
+  // Diagnostic & réconciliation Caisse <-> Commandes
+  const [showReconciliationPanel, setShowReconciliationPanel] = useState(false);
+  const [confirmPurgeScope, setConfirmPurgeScope] = useState<'orphans' | 'cancelled' | null>(null);
+  const [reconcileBusyId, setReconcileBusyId] = useState<string | null>(null);
+  const [reconcileFeedback, setReconcileFeedback] = useState<{
+    text: string;
+    tone: 'success' | 'error';
+  } | null>(null);
+
+  const isOwnerOrAdmin = useMemo(() => {
+    const cleanEmail = (currentUser?.email || '').trim().toLowerCase();
+    const isSA =
+      isSuperAdmin ||
+      currentUser?.role === 'superadmin' ||
+      cleanEmail === 'abdourahmanebathily1@gmail.com';
+    const isBoutiqueOwner = Boolean(
+      currentBoutique &&
+        (currentBoutique.ownerId === currentUser?.id ||
+          (currentBoutique.ownerEmail &&
+            cleanEmail &&
+            currentBoutique.ownerEmail.trim().toLowerCase() === cleanEmail))
+    );
+    const memberRecord = storeMembers.find(
+      (m) =>
+        m.storeId === currentBoutique?.id &&
+        (m.userId === currentUser?.id ||
+          (m.email && cleanEmail && m.email.trim().toLowerCase() === cleanEmail))
+    );
+    const effectiveRole = memberRecord ? memberRecord.role : currentUser?.role;
+    return Boolean(isSA || isBoutiqueOwner || effectiveRole === 'owner' || effectiveRole === 'admin');
+  }, [currentUser, currentBoutique, storeMembers, isSuperAdmin]);
+
+  const showReconcileMessage = (text: string, tone: 'success' | 'error' = 'success') => {
+    setReconcileFeedback({ text, tone });
+    window.setTimeout(() => {
+      setReconcileFeedback((prev) => (prev?.text === text ? null : prev));
+    }, 6000);
+  };
+
+  const handleRestoreOrder = async (trxId: string) => {
+    setReconcileBusyId(`restore-${trxId}`);
+    try {
+      const restored = await restoreOrderFromOrphanTransaction(trxId);
+      showReconcileMessage(
+        `Commande ${restored.invoiceNumber} (${restored.clientName}) reconstruite et rattachée à la caisse.`,
+        'success'
+      );
+    } catch (err: any) {
+      showReconcileMessage(
+        err?.message || 'Impossible de reconstruire cette commande.',
+        'error'
+      );
+    } finally {
+      setReconcileBusyId(null);
+    }
+  };
+
+  const handleConfirmPurge = async (scope: 'orphans' | 'cancelled') => {
+    const ids =
+      scope === 'orphans'
+        ? reconciliationReport.orphanTransactions.map((t) => t.id)
+        : reconciliationReport.cancelledOrderTransactions.map((t) => t.id);
+    if (ids.length === 0) return;
+
+    setReconcileBusyId(`purge-${scope}`);
+    try {
+      const count = await purgeOrphanTransactions(ids);
+      setConfirmPurgeScope(null);
+      showReconcileMessage(
+        `${count} écriture(s) comptable(s) nettoyée(s) avec succès.`,
+        'success'
+      );
+    } catch (err: any) {
+      showReconcileMessage(
+        err?.message || 'Erreur lors du nettoyage des écritures.',
+        'error'
+      );
+    } finally {
+      setReconcileBusyId(null);
+    }
+  };
+
+  const handleSyncMissingOrders = async (orderIds: string[], busyKey: string) => {
+    if (orderIds.length === 0) return;
+    setReconcileBusyId(busyKey);
+    try {
+      const createdCount = await syncMissingOrderTransactions(orderIds);
+      showReconcileMessage(
+        `${createdCount} écriture(s) de caisse synchronisée(s) avec succès.`,
+        'success'
+      );
+    } catch (err: any) {
+      showReconcileMessage(
+        err?.message || 'Erreur lors de la synchronisation en caisse.',
+        'error'
+      );
+    } finally {
+      setReconcileBusyId(null);
+    }
+  };
 
   const canCreateExpense = hasPermission('expenses.create');
   const canExport = hasPermission('reports.export');
@@ -228,6 +340,28 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
             <Printer className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Imprimer</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setShowReconciliationPanel((prev) => !prev)}
+            className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+              reconciliationReport.hasDiscrepancy
+                ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+            title="Vérifier la concordance entre les ventes enregistrées et la caisse"
+          >
+            {reconciliationReport.hasDiscrepancy ? (
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+            ) : (
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+            )}
+            <span>
+              {reconciliationReport.hasDiscrepancy
+                ? 'Écart détecté'
+                : 'Cohérence caisse'}
+            </span>
+          </button>
         </div>
       </div>
 
@@ -352,13 +486,372 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
         )}
       </div>
 
+      {/* Diagnostic & Réconciliation Caisse <-> Commandes */}
+      {(reconciliationReport.hasDiscrepancy || showReconciliationPanel) && (
+        <div
+          className={`rounded-xl border p-4 sm:p-5 space-y-4 ${
+            reconciliationReport.hasDiscrepancy
+              ? 'bg-amber-50/50 border-amber-200'
+              : 'bg-emerald-50/40 border-emerald-200'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div
+                className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${
+                  reconciliationReport.hasDiscrepancy
+                    ? 'bg-amber-100 border-amber-200 text-amber-700'
+                    : 'bg-emerald-100 border-emerald-200 text-emerald-700'
+                }`}
+              >
+                {reconciliationReport.hasDiscrepancy ? (
+                  <AlertTriangle className="w-4 h-4" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4" />
+                )}
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">
+                  Contrôle de cohérence Caisse ↔ Commandes
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {reconciliationReport.hasDiscrepancy
+                    ? 'Des écritures de caisse sans commande correspondante ou des ventes soldées sans écriture ont été détectées.'
+                    : 'Toutes les commandes soldées correspondent exactement aux écritures enregistrées en caisse.'}
+                </p>
+              </div>
+            </div>
+
+            {!reconciliationReport.hasDiscrepancy && (
+              <button
+                type="button"
+                onClick={() => setShowReconciliationPanel(false)}
+                className="text-xs font-semibold text-slate-500 hover:text-slate-800 px-2.5 py-1 rounded-lg border border-slate-200 bg-white self-start sm:self-center cursor-pointer"
+              >
+                Masquer
+              </button>
+            )}
+          </div>
+
+          {reconcileFeedback && (
+            <div
+              className={`p-3 rounded-lg border text-xs flex items-center justify-between ${
+                reconcileFeedback.tone === 'error'
+                  ? 'bg-rose-50 border-rose-200 text-rose-800'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              }`}
+            >
+              <span className="font-medium">{reconcileFeedback.text}</span>
+              <button
+                type="button"
+                onClick={() => setReconcileFeedback(null)}
+                className="text-slate-400 hover:text-slate-700 font-bold px-1"
+              >
+                ×
+              </button>
+            </div>
+          )}
+
+          {/* Metrics comparison row */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div className="bg-white rounded-lg border border-slate-200/80 px-3.5 py-2.5">
+              <span className="text-[11px] text-slate-500 block">
+                Commandes soldées ({reconciliationReport.settledOrdersCount})
+              </span>
+              <span className="font-mono text-sm font-bold tabular-nums text-slate-900 mt-0.5 block">
+                {reconciliationReport.settledOrdersTotal.toLocaleString('fr-FR')} F
+              </span>
+            </div>
+            <div className="bg-white rounded-lg border border-slate-200/80 px-3.5 py-2.5">
+              <span className="text-[11px] text-slate-500 block">
+                Encaissements nets caisse (Ventes − Remb.)
+              </span>
+              <span className="font-mono text-sm font-bold tabular-nums text-slate-900 mt-0.5 block">
+                {reconciliationReport.recordedSalesNetTotal.toLocaleString('fr-FR')} F
+              </span>
+            </div>
+            <div className="bg-white rounded-lg border border-slate-200/80 px-3.5 py-2.5">
+              <span className="text-[11px] text-slate-500 block">Écart Caisse − Commandes</span>
+              <span
+                className={`font-mono text-sm font-bold tabular-nums mt-0.5 block ${
+                  reconciliationReport.netGap === 0
+                    ? 'text-emerald-700'
+                    : 'text-amber-700'
+                }`}
+              >
+                {reconciliationReport.netGap > 0 ? '+' : ''}
+                {reconciliationReport.netGap.toLocaleString('fr-FR')} F
+              </span>
+            </div>
+          </div>
+
+          {/* A. Orphan Transactions (missing Order document) */}
+          {reconciliationReport.orphanTransactions.length > 0 && (
+            <div className="bg-white rounded-lg border border-amber-200 p-3.5 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-slate-900">
+                    {reconciliationReport.orphanTransactions.length} écriture(s) de caisse sans commande associée ({reconciliationReport.orphanTransactionsTotal.toLocaleString('fr-FR')} F)
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Ces encaissements existent en caisse mais leur commande n'apparaît plus dans la liste des ventes (écrasement ou suppression).
+                  </p>
+                </div>
+
+                {isOwnerOrAdmin && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    {confirmPurgeScope === 'orphans' ? (
+                      <div className="flex items-center gap-1.5 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded-lg">
+                        <span className="text-[11px] font-semibold text-rose-800">
+                          Confirmer la suppression ?
+                        </span>
+                        <button
+                          type="button"
+                          disabled={reconcileBusyId !== null}
+                          onClick={() => handleConfirmPurge('orphans')}
+                          className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer"
+                        >
+                          {reconcileBusyId === 'purge-orphans' ? 'Suppression...' : 'Oui'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reconcileBusyId !== null}
+                          onClick={() => setConfirmPurgeScope(null)}
+                          className="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700 text-[11px] font-medium cursor-pointer"
+                        >
+                          Annuler
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={reconcileBusyId !== null}
+                        onClick={() => setConfirmPurgeScope('orphans')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Purger les écritures orphelines
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="divide-y divide-slate-100 border border-slate-100 rounded-lg overflow-hidden">
+                {reconciliationReport.orphanTransactions.map((trx) => {
+                  const isSale = !trx.type || trx.type === 'vente';
+                  const isBusy = reconcileBusyId === `restore-${trx.id}`;
+                  return (
+                    <div
+                      key={trx.id}
+                      className="px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-slate-50/70"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-bold text-slate-900">
+                            {trx.invoiceNumber || trx.id}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {trx.timestamp}
+                          </span>
+                          <span className="font-medium text-slate-700">
+                            {trx.clientName || 'Client Comptoir'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {trx.itemsSummary || 'Sans détail'}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <span className="font-mono font-bold tabular-nums text-slate-900">
+                          {isSale ? '' : '−'}
+                          {Number(trx.amount || 0).toLocaleString('fr-FR')} F
+                        </span>
+                        {isOwnerOrAdmin && isSale && (
+                          <button
+                            type="button"
+                            disabled={reconcileBusyId !== null}
+                            onClick={() => handleRestoreOrder(trx.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-3 h-3" />
+                            )}
+                            Recréer la commande
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* B. Transactions still active for Cancelled Orders */}
+          {reconciliationReport.cancelledOrderTransactions.length > 0 && (
+            <div className="bg-white rounded-lg border border-amber-200 p-3.5 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-slate-900">
+                    {reconciliationReport.cancelledOrderTransactions.length} écriture(s) encaissée(s) sur commande(s) annulée(s) ({reconciliationReport.cancelledOrderTransactionsTotal.toLocaleString('fr-FR')} F)
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Ces encaissements gonflent encore le chiffre d'affaires alors que la commande associée est annulée.
+                  </p>
+                </div>
+
+                {isOwnerOrAdmin && (
+                  <div className="shrink-0">
+                    {confirmPurgeScope === 'cancelled' ? (
+                      <div className="flex items-center gap-1.5 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded-lg">
+                        <span className="text-[11px] font-semibold text-rose-800">
+                          Retirer ces écritures ?
+                        </span>
+                        <button
+                          type="button"
+                          disabled={reconcileBusyId !== null}
+                          onClick={() => handleConfirmPurge('cancelled')}
+                          className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer"
+                        >
+                          {reconcileBusyId === 'purge-cancelled' ? 'Suppression...' : 'Oui'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reconcileBusyId !== null}
+                          onClick={() => setConfirmPurgeScope(null)}
+                          className="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700 text-[11px] font-medium cursor-pointer"
+                        >
+                          Annuler
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={reconcileBusyId !== null}
+                        onClick={() => setConfirmPurgeScope('cancelled')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Nettoyer ces écritures
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="divide-y divide-slate-100 border border-slate-100 rounded-lg overflow-hidden">
+                {reconciliationReport.cancelledOrderTransactions.map((trx) => (
+                  <div
+                    key={trx.id}
+                    className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-bold text-slate-900 mr-2">
+                        {trx.invoiceNumber || trx.id}
+                      </span>
+                      <span className="text-slate-600">{trx.clientName}</span>
+                      <span className="text-[11px] font-mono text-slate-400 ml-2">
+                        {trx.timestamp}
+                      </span>
+                    </div>
+                    <span className="font-mono font-bold tabular-nums text-rose-700 shrink-0">
+                      {Number(trx.amount || 0).toLocaleString('fr-FR')} F
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* C. Settled Orders without Transaction */}
+          {reconciliationReport.settledOrdersWithoutTransaction.length > 0 && (
+            <div className="bg-white rounded-lg border border-amber-200 p-3.5 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-slate-900">
+                    {reconciliationReport.settledOrdersWithoutTransaction.length} commande(s) soldée(s) absente(s) de la caisse ({reconciliationReport.settledOrdersWithoutTransactionTotal.toLocaleString('fr-FR')} F)
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Ces commandes sont marquées soldées mais aucune écriture d'encaissement correspondante n'a été enregistrée.
+                  </p>
+                </div>
+
+                {isOwnerOrAdmin && (
+                  <button
+                    type="button"
+                    disabled={reconcileBusyId !== null}
+                    onClick={() =>
+                      handleSyncMissingOrders(
+                        reconciliationReport.settledOrdersWithoutTransaction.map((o) => o.id),
+                        'sync-all'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    {reconcileBusyId === 'sync-all' ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3 h-3" />
+                    )}
+                    Tout synchroniser en caisse
+                  </button>
+                )}
+              </div>
+
+              <div className="divide-y divide-slate-100 border border-slate-100 rounded-lg overflow-hidden">
+                {reconciliationReport.settledOrdersWithoutTransaction.map((ord) => (
+                  <div
+                    key={ord.id}
+                    className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-bold text-slate-900 mr-2">
+                        {ord.invoiceNumber}
+                      </span>
+                      <span className="font-medium text-slate-700 mr-2">{ord.clientName}</span>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {ord.deliveredAt || ord.createdAt}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <span className="font-mono font-bold tabular-nums text-slate-900">
+                        {Number(ord.totalAmount || 0).toLocaleString('fr-FR')} F
+                      </span>
+                      {isOwnerOrAdmin && (
+                        <button
+                          type="button"
+                          disabled={reconcileBusyId !== null}
+                          onClick={() => handleSyncMissingOrders([ord.id], `sync-${ord.id}`)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {reconcileBusyId === `sync-${ord.id}` ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Plus className="w-3 h-3" />
+                          )}
+                          Créer l'écriture
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 4 Financial Balances Cards (Rigorous separation between CA, Dépenses, Bénéfice and Trésorerie) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* Total Revenue (Ventes) */}
+        {/* Total Revenue (Ventes nettes) */}
         <div className="bg-white rounded-xl p-4 sm:p-5 border border-slate-200/80 shadow-2xs space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-600 uppercase tracking-wider">
-              Chiffre d'Affaires Brut
+              Chiffre d'Affaires Net
             </span>
             <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
               <TrendingUp className="w-3.5 h-3.5" />
@@ -464,6 +957,14 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                 Ventes ({transactions.filter((t: Transaction) => t.type === 'vente' || !t.type).length})
               </button>
               <button
+                onClick={() => setTypeFilter('remboursement')}
+                className={`px-2.5 py-1 rounded text-xs font-semibold transition-all ${
+                  typeFilter === 'remboursement' ? 'bg-white text-amber-700 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Remb. ({transactions.filter((t: Transaction) => t.type === 'remboursement').length})
+              </button>
+              <button
                 onClick={() => setTypeFilter('depense')}
                 className={`px-2.5 py-1 rounded text-xs font-semibold transition-all ${
                   typeFilter === 'depense' ? 'bg-white text-rose-700 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
@@ -556,6 +1057,8 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
               <tbody className="divide-y divide-neutral-100 font-sans">
                 {filteredTransactions.map((t) => {
                   const isExpense = t.type === 'depense';
+                  const isRefund = t.type === 'remboursement';
+                  const isOutflow = isExpense || isRefund;
                   return (
                     <tr key={t.id} className="hover:bg-neutral-50/70 transition-colors">
                       <td className="py-3.5 px-4 font-mono font-bold text-neutral-900 whitespace-nowrap">
@@ -568,6 +1071,10 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                         {isExpense ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200/60">
                             Dépense
+                          </span>
+                        ) : isRefund ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200/60">
+                            Remboursement
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200/60">
@@ -608,8 +1115,8 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                           )}
                         </div>
                       </td>
-                      <td className={`py-3.5 px-4 text-right font-mono font-bold whitespace-nowrap tabular-nums ${isExpense ? 'text-rose-600' : 'text-neutral-900'}`}>
-                        {isExpense ? `- ${t.amount.toLocaleString('fr-FR')} F` : `+ ${t.amount.toLocaleString('fr-FR')} F`}
+                      <td className={`py-3.5 px-4 text-right font-mono font-bold whitespace-nowrap tabular-nums ${isExpense ? 'text-rose-600' : isRefund ? 'text-amber-700' : 'text-neutral-900'}`}>
+                        {isOutflow ? `- ${t.amount.toLocaleString('fr-FR')} F` : `+ ${t.amount.toLocaleString('fr-FR')} F`}
                       </td>
                       <td className="py-3.5 px-4 text-center whitespace-nowrap">
                         {t.invoiceNumber ? (
