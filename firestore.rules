@@ -132,19 +132,36 @@ service cloud.firestore {
         (isTenantMember(boutiqueId) && effectiveBoutiqueRole(boutiqueId) in allowedRoles);
     }
 
-    function isValidInvitationAcceptance(invId, targetStoreId, targetRole) {
+    function isValidInvitationRequestUpdate(existingData, incomingData) {
       return isSignedIn() &&
-        request.auth.token.email != null &&
-        invId is string &&
-        isValidId(invId) &&
-        exists(/databases/$(database)/documents/store_invitations/$(invId)) &&
-        get(/databases/$(database)/documents/store_invitations/$(invId)).data.storeId == targetStoreId &&
-        get(/databases/$(database)/documents/store_invitations/$(invId)).data.status == 'pending' &&
-        get(/databases/$(database)/documents/store_invitations/$(invId)).data.email is string &&
-        get(/databases/$(database)/documents/store_invitations/$(invId)).data.email.lower() == request.auth.token.email.lower() &&
-        targetRole is string &&
-        targetRole == get(/databases/$(database)/documents/store_invitations/$(invId)).data.role &&
-        !(targetRole in ['owner', 'superadmin', 'platform_admin']);
+        'status' in existingData && existingData.status == 'pending' &&
+        incomingData.status == 'awaiting_approval' &&
+        'requestedByUserId' in incomingData &&
+        incomingData.requestedByUserId == request.auth.uid &&
+        incomingData.diff(existingData).affectedKeys().hasOnly([
+          'status',
+          'requestedByUserId',
+          'requestedByName',
+          'requestedByEmail',
+          'requestedByPhone',
+          'requestedAt'
+        ]) &&
+        (!('requestedByName' in incomingData) || (incomingData.requestedByName is string && incomingData.requestedByName.size() <= 120)) &&
+        (!('requestedByEmail' in incomingData) || (incomingData.requestedByEmail is string && incomingData.requestedByEmail.size() <= 150)) &&
+        (!('requestedByPhone' in incomingData) || (incomingData.requestedByPhone is string && incomingData.requestedByPhone.size() <= 50)) &&
+        (!('requestedAt' in incomingData) || (incomingData.requestedAt is string && incomingData.requestedAt.size() <= 50)) &&
+        (
+          !('email' in existingData) ||
+          !(existingData.email is string) ||
+          existingData.email == '' ||
+          (request.auth.token.email != null && existingData.email.lower() == request.auth.token.email.lower())
+        ) &&
+        'token' in existingData &&
+        existingData.token is string &&
+        isValidId(existingData.token) &&
+        exists(/databases/$(database)/documents/invitation_codes/$(existingData.token)) &&
+        getAfter(/databases/$(database)/documents/invitation_codes/$(existingData.token)).data.requestedByUserId == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/invitation_codes/$(existingData.token)).data.status == 'awaiting_approval';
     }
 
     // --- Collections & Multi-Boutique Isolation ---
@@ -267,8 +284,7 @@ service cloud.firestore {
           (
             !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) && (
               isBoutiqueOwner(boutiqueId) ||
-              hasBoutiqueRole(boutiqueId, ['owner', 'admin']) ||
-              (isSelf(memberId) && 'invitationId' in incoming() && isValidInvitationAcceptance(incoming().invitationId, boutiqueId, incoming().role))
+              hasBoutiqueRole(boutiqueId, ['owner', 'admin'])
             )
           )
         );
@@ -430,13 +446,8 @@ service cloud.firestore {
         incoming().storeId.size() > 0 && (
           isSuperAdmin() ||
           (
-            !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) && (
-              hasBoutiqueRole(incoming().storeId, ['owner', 'admin']) ||
-              ('userId' in incoming() &&
-               incoming().userId == request.auth.uid &&
-               'invitationId' in incoming() &&
-               isValidInvitationAcceptance(incoming().invitationId, incoming().storeId, incoming().role))
-            )
+            !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) &&
+            hasBoutiqueRole(incoming().storeId, ['owner', 'admin'])
           )
         );
       allow update: if isSignedIn() && isValidId(memberId) &&
@@ -454,39 +465,87 @@ service cloud.firestore {
         hasBoutiqueRole(existing().storeId, ['owner', 'admin']);
     }
 
-    // Store Invitations (Boutique-scoped team invitations)
+    // Store Invitations (Boutique-scoped team invitations requiring owner/admin validation)
     match /store_invitations/{invitationId} {
       allow get: if isSignedIn() && isValidId(invitationId) && (
         isSuperAdmin() ||
         ('storeId' in existing() && isTenantMember(existing().storeId)) ||
-        (request.auth.token.email != null && 'email' in existing() &&
-          (existing().email == request.auth.token.email || existing().email == request.auth.token.email.lower()))
+        ('requestedByUserId' in existing() && existing().requestedByUserId == request.auth.uid) ||
+        (request.auth.token.email != null && 'email' in existing() && existing().email is string && existing().email != '' &&
+          (existing().email == request.auth.token.email || existing().email.lower() == request.auth.token.email.lower()))
       );
       allow list: if isSignedIn() && (
         isSuperAdmin() ||
         ('storeId' in existing() && hasStoreAccessInProfile(existing().storeId)) ||
-        (request.auth.token.email != null && 'email' in existing() &&
-          (existing().email == request.auth.token.email || existing().email == request.auth.token.email.lower()))
+        ('requestedByUserId' in existing() && existing().requestedByUserId == request.auth.uid) ||
+        (request.auth.token.email != null && 'email' in existing() && existing().email is string && existing().email != '' &&
+          (existing().email == request.auth.token.email || existing().email.lower() == request.auth.token.email.lower()))
       );
       allow create: if isSignedIn() && isValidId(invitationId) &&
         'storeId' in incoming() &&
         incoming().storeId is string &&
         incoming().storeId.size() > 0 &&
+        'name' in incoming() &&
+        incoming().name is string &&
+        incoming().name.size() >= 1 &&
+        incoming().name.size() <= 120 &&
+        'token' in incoming() &&
+        incoming().token is string &&
+        incoming().token.size() >= 4 &&
+        incoming().token.size() <= 128 &&
+        incoming().status == 'pending' &&
+        (!('email' in incoming()) || (incoming().email is string && incoming().email.size() <= 150)) &&
+        (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 50)) &&
         !('role' in incoming() && incoming().role in ['owner', 'superadmin', 'platform_admin']) &&
         hasBoutiqueRole(incoming().storeId, ['owner', 'admin', 'manager']);
       allow update: if isSignedIn() && isValidId(invitationId) &&
         'storeId' in existing() &&
         (!('storeId' in incoming()) || incoming().storeId == existing().storeId) && (
-          hasBoutiqueRole(existing().storeId, ['owner', 'admin', 'manager']) ||
+          isSuperAdmin() ||
           (
-            request.auth.token.email != null &&
-            'email' in existing() &&
-            (existing().email == request.auth.token.email || existing().email == request.auth.token.email.lower()) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status']) &&
-            incoming().status == 'accepted'
-          )
+            !('role' in incoming() && incoming().role in ['owner', 'superadmin', 'platform_admin']) && (
+              hasBoutiqueRole(existing().storeId, ['owner', 'admin']) ||
+              (hasBoutiqueRole(existing().storeId, ['manager']) && !(incoming().status in ['accepted', 'rejected']))
+            )
+          ) ||
+          isValidInvitationRequestUpdate(existing(), incoming())
         );
       allow delete: if isSignedIn() && isValidId(invitationId) &&
+        'storeId' in existing() &&
+        hasBoutiqueRole(existing().storeId, ['owner', 'admin', 'manager']);
+    }
+
+    // Non-PII Invitation Code Lookup (strict get-only by exact code, NO list enumeration)
+    match /invitation_codes/{code} {
+      allow get: if isSignedIn() && isValidId(code);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(code) &&
+        incoming().keys().hasAll(['code', 'invitationId', 'storeId', 'storeName', 'role', 'status', 'expiresAt']) &&
+        incoming().keys().hasOnly(['code', 'invitationId', 'storeId', 'storeName', 'role', 'status', 'expiresAt']) &&
+        incoming().code == code &&
+        incoming().invitationId is string && isValidId(incoming().invitationId) &&
+        incoming().storeId is string && incoming().storeId.size() > 0 &&
+        incoming().storeName is string && incoming().storeName.size() <= 120 &&
+        incoming().status == 'pending' &&
+        incoming().expiresAt is string && incoming().expiresAt.size() <= 50 &&
+        !(incoming().role in ['owner', 'superadmin', 'platform_admin']) &&
+        hasBoutiqueRole(incoming().storeId, ['owner', 'admin', 'manager']);
+      allow update: if isSignedIn() && isValidId(code) &&
+        'storeId' in existing() &&
+        (!('storeId' in incoming()) || incoming().storeId == existing().storeId) &&
+        (!('invitationId' in incoming()) || incoming().invitationId == existing().invitationId) &&
+        (!('code' in incoming()) || incoming().code == existing().code) && (
+          isSuperAdmin() ||
+          hasBoutiqueRole(existing().storeId, ['owner', 'admin']) ||
+          (
+            existing().status == 'pending' &&
+            incoming().status == 'awaiting_approval' &&
+            'requestedByUserId' in incoming() &&
+            incoming().requestedByUserId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'requestedByUserId', 'requestedAt'])
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(code) &&
         'storeId' in existing() &&
         hasBoutiqueRole(existing().storeId, ['owner', 'admin', 'manager']);
     }

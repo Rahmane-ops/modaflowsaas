@@ -31,6 +31,7 @@ import {
   OrderItem,
   StoreMember,
   StoreInvitation,
+  InvitationCodeLookup,
   StoreCategory,
   StockMovement
 } from '../types';
@@ -1601,48 +1602,239 @@ export const deleteStoreMemberFromFirestore = async (member: StoreMember): Promi
 };
 
 /**
- * Save a StoreInvitation in Firestore
+ * Save a StoreInvitation + its non-PII /invitation_codes/{code} lookup doc atomically
  */
 export const saveInvitationToFirestore = async (invitation: StoreInvitation): Promise<void> => {
   if (!auth.currentUser) return;
   try {
+    const batch = writeBatch(db);
     const docRef = doc(db, 'store_invitations', invitation.id);
-    await setDoc(docRef, sanitizeForFirestore(invitation), { merge: true });
+    batch.set(docRef, sanitizeForFirestore(invitation), { merge: true });
+
+    if (invitation.token && invitation.status === 'pending') {
+      const cleanCode = invitation.token.trim().toUpperCase();
+      const codeRef = doc(db, 'invitation_codes', cleanCode);
+      const lookupDoc: InvitationCodeLookup = {
+        code: cleanCode,
+        invitationId: invitation.id,
+        storeId: invitation.storeId,
+        storeName: invitation.storeName,
+        role: invitation.role,
+        status: 'pending',
+        expiresAt: invitation.expiresAt,
+      };
+      batch.set(codeRef, lookupDoc);
+    }
+
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `store_invitations/${invitation.id}`);
   }
 };
 
 /**
- * Delete a StoreInvitation from Firestore
+ * Delete a StoreInvitation and its associated /invitation_codes/{code} lookup doc
  */
-export const deleteInvitationFromFirestore = async (invitationId: string): Promise<void> => {
+export const deleteInvitationFromFirestore = async (
+  invitationId: string,
+  token?: string
+): Promise<void> => {
   if (!auth.currentUser) return;
   try {
-    await deleteDoc(doc(db, 'store_invitations', invitationId));
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'store_invitations', invitationId));
+    if (token) {
+      const cleanCode = token.trim().toUpperCase();
+      batch.delete(doc(db, 'invitation_codes', cleanCode));
+    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `store_invitations/${invitationId}`);
   }
 };
 
 /**
- * Find pending invitation by token for current user
+ * Get non-PII InvitationCodeLookup by exact code (no list enumeration allowed)
+ */
+export const lookupInvitationCodeFromFirestore = async (
+  rawCode: string
+): Promise<InvitationCodeLookup | null> => {
+  if (!auth.currentUser) return null;
+  const cleanCode = rawCode.trim().toUpperCase().replace(/\s+/g, '');
+  if (!cleanCode) return null;
+  try {
+    const snap = await getDoc(doc(db, 'invitation_codes', cleanCode));
+    if (!snap.exists()) return null;
+    return { ...(snap.data() as InvitationCodeLookup), code: snap.id };
+  } catch (error) {
+    console.warn('[Firestore] Lookup invitation code notice:', error);
+    return null;
+  }
+};
+
+/**
+ * Subscribe in real time to an invitation code status (so employee sees approval/rejection live)
+ */
+export const subscribeToInvitationCode = (
+  rawCode: string,
+  onUpdate: (lookup: InvitationCodeLookup | null) => void,
+  onError?: (err: any) => void
+): Unsubscribe => {
+  if (!auth.currentUser) return () => {};
+  const cleanCode = rawCode.trim().toUpperCase().replace(/\s+/g, '');
+  if (!cleanCode) return () => {};
+  try {
+    return onSnapshot(
+      doc(db, 'invitation_codes', cleanCode),
+      (snap) => {
+        if (!snap.exists()) {
+          onUpdate(null);
+          return;
+        }
+        onUpdate({ ...(snap.data() as InvitationCodeLookup), code: snap.id });
+      },
+      (err) => {
+        if (!auth.currentUser) return;
+        console.warn('[Firestore] Invitation code listener notice:', err);
+        if (onError) onError(err);
+      }
+    );
+  } catch (err) {
+    console.warn('[Firestore] Failed to subscribe invitation code:', err);
+    return () => {};
+  }
+};
+
+/**
+ * Atomically submits an employee's join request for a pending invitation code.
+ * Updates both /invitation_codes/{code} and /store_invitations/{invitationId} in one batch
+ * so Firestore rules can verify getAfter proof without granting membership yet.
+ */
+export const submitInvitationJoinRequestAtomic = async (params: {
+  code: string;
+  invitationId: string;
+  requestedByUserId: string;
+  requestedByName: string;
+  requestedByEmail: string;
+  requestedByPhone: string;
+  requestedAt: string;
+}): Promise<void> => {
+  if (!auth.currentUser) throw new Error('Vous devez être connecté pour envoyer cette demande.');
+  const cleanCode = params.code.trim().toUpperCase().replace(/\s+/g, '');
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'invitation_codes', cleanCode), {
+      status: 'awaiting_approval',
+      requestedByUserId: params.requestedByUserId,
+      requestedAt: params.requestedAt,
+    });
+    batch.update(doc(db, 'store_invitations', params.invitationId), {
+      status: 'awaiting_approval',
+      requestedByUserId: params.requestedByUserId,
+      requestedByName: (params.requestedByName || '').slice(0, 120),
+      requestedByEmail: (params.requestedByEmail || '').slice(0, 150),
+      requestedByPhone: (params.requestedByPhone || '').slice(0, 50),
+      requestedAt: params.requestedAt,
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `invitation_codes/${cleanCode}`);
+  }
+};
+
+/**
+ * Owner/Admin approves an awaiting_approval invitation atomically:
+ * creates StoreMember in /store_members + /boutiques/{storeId}/members/{uid}
+ * and marks both invitation docs as accepted.
+ */
+export const approveInvitationAtomic = async (
+  invitation: StoreInvitation,
+  member: StoreMember,
+  approvedBy: string,
+  approvedAt: string
+): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'store_members', member.id), sanitizeForFirestore(member), { merge: true });
+    if (member.userId) {
+      batch.set(
+        doc(db, 'boutiques', member.storeId, 'members', member.userId),
+        sanitizeForFirestore(member),
+        { merge: true }
+      );
+    }
+    batch.update(doc(db, 'store_invitations', invitation.id), {
+      status: 'accepted',
+      approvedAt,
+      approvedBy: approvedBy.slice(0, 120),
+    });
+    if (invitation.token) {
+      const cleanCode = invitation.token.trim().toUpperCase().replace(/\s+/g, '');
+      batch.update(doc(db, 'invitation_codes', cleanCode), {
+        status: 'accepted',
+        approvedAt,
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `store_invitations/${invitation.id}`);
+  }
+};
+
+/**
+ * Owner/Admin rejects an awaiting_approval invitation atomically.
+ */
+export const rejectInvitationAtomic = async (
+  invitation: StoreInvitation,
+  rejectedBy: string,
+  rejectedAt: string
+): Promise<void> => {
+  if (!auth.currentUser) return;
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'store_invitations', invitation.id), {
+      status: 'rejected',
+      rejectedAt,
+      rejectedBy: rejectedBy.slice(0, 120),
+    });
+    if (invitation.token) {
+      const cleanCode = invitation.token.trim().toUpperCase().replace(/\s+/g, '');
+      batch.update(doc(db, 'invitation_codes', cleanCode), {
+        status: 'rejected',
+        rejectedAt,
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `store_invitations/${invitation.id}`);
+  }
+};
+
+/**
+ * Find pending invitation by token for current user (legacy email fallback + new code lookup)
  */
 export const findInvitationByTokenFromFirestore = async (
   token: string,
   userEmail?: string | null
 ): Promise<StoreInvitation | null> => {
   if (!auth.currentUser) return null;
+  const cleanCode = token.trim().toUpperCase().replace(/\s+/g, '');
   try {
+    const codeLookup = await lookupInvitationCodeFromFirestore(cleanCode);
+    if (codeLookup?.invitationId) {
+      const invSnap = await getDoc(doc(db, 'store_invitations', codeLookup.invitationId));
+      if (invSnap.exists()) {
+        return { ...(invSnap.data() as StoreInvitation), id: invSnap.id };
+      }
+    }
     const invCol = collection(db, 'store_invitations');
     const cleanEmail = (userEmail || auth.currentUser.email || '').trim().toLowerCase();
-    const q = cleanEmail
-      ? query(invCol, where('email', '==', cleanEmail))
-      : query(invCol, where('token', '==', token.trim()));
-    const snap = await getDocs(q);
+    if (!cleanEmail) return null;
+    const snap = await getDocs(query(invCol, where('email', '==', cleanEmail)));
     for (const d of snap.docs) {
       const inv = { ...(d.data() as StoreInvitation), id: d.id };
-      if (inv.token === token.trim() && inv.status === 'pending') {
+      if (inv.token.toUpperCase() === cleanCode && inv.status === 'pending') {
         return inv;
       }
     }

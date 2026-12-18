@@ -5,12 +5,15 @@ import {
   ROLE_PERMISSIONS, 
   PERMISSION_LABELS 
 } from '../services/securityService';
-import { UserRole, PermissionKey } from '../types';
+import { UserRole, PermissionKey, StoreInvitation } from '../types';
+import {
+  buildInvitationLink,
+  buildInvitationWhatsAppUrl,
+} from '../utils/invitationUtils';
 import { 
   X, 
   UserPlus, 
   Users, 
-  Shield, 
   Mail, 
   Check, 
   AlertTriangle, 
@@ -20,7 +23,9 @@ import {
   Clock, 
   Ban, 
   RefreshCw,
-  Sparkles
+  MessageCircle,
+  Phone,
+  ShieldCheck,
 } from 'lucide-react';
 
 interface TeamManagementModalProps {
@@ -38,20 +43,27 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
     toggleMemberStatus, 
     removeMember, 
     cancelInvitation,
+    approveInvitation,
+    rejectInvitation,
     hasPermission,
-    currentUser
+    currentUser,
+    boutiques,
   } = useStore();
 
   const [activeTab, setActiveTab] = useState<'members' | 'invite' | 'invitations'>('members');
   
   // Invite form state
   const [inviteEmail, setInviteEmail] = useState('');
+  const [invitePhone, setInvitePhone] = useState('');
   const [inviteName, setInviteName] = useState('');
   const [inviteRole, setInviteRole] = useState<UserRole>('cashier');
   const [customPerms, setCustomPerms] = useState<PermissionKey[]>(ROLE_PERMISSIONS.cashier);
   const [inviteMsg, setInviteMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [createdInvitation, setCreatedInvitation] = useState<StoreInvitation | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [processingInvId, setProcessingInvId] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
   // Edit member modal/state
   const [editingMemberId, setEditingMemberId] = useState<string | null>(null);
@@ -62,13 +74,55 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
 
   if (!isOpen) return null;
 
-  const canManage = hasPermission('manage_employees');
+  const cleanUserEmail = (currentUser.email || '').trim().toLowerCase();
+  const activeMemberRecord = storeMembers.find(
+    (m) =>
+      m.storeId === currentBoutique.id &&
+      (m.userId === currentUser.id ||
+        (m.email && m.email.trim().toLowerCase() === cleanUserEmail))
+  );
+  const activeBoutiqueObj = boutiques.find((b) => b.id === currentBoutique.id) || currentBoutique;
+  const isOwnerOfCurrentBoutique = Boolean(
+    activeBoutiqueObj &&
+      (activeBoutiqueObj.ownerId === currentUser.id ||
+        (activeBoutiqueObj.ownerEmail &&
+          cleanUserEmail &&
+          activeBoutiqueObj.ownerEmail.trim().toLowerCase() === cleanUserEmail))
+  );
+  const effectiveRole: UserRole =
+    currentUser.role === 'superadmin' || cleanUserEmail === 'abdourahmanebathily1@gmail.com'
+      ? 'superadmin'
+      : isOwnerOfCurrentBoutique
+      ? 'owner'
+      : activeMemberRecord
+      ? activeMemberRecord.role
+      : currentUser.role;
+
+  const canManage = hasPermission('manage_employees') || hasPermission('members.invite');
+  const canApproveRequests = ['superadmin', 'owner', 'admin'].includes(effectiveRole);
   const canEditRoles = hasPermission('edit_employee_roles');
   const canSuspend = hasPermission('suspend_member');
 
   const boutiqueMembers = storeMembers.filter((m) => m.storeId === currentBoutique.id);
   const boutiqueInvitations = invitations.filter((i) => i.storeId === currentBoutique.id);
-  const pendingBoutiqueInvitations = boutiqueInvitations.filter((i) => i.status === 'pending');
+  const statusOrder: Record<StoreInvitation['status'], number> = {
+    awaiting_approval: 0,
+    pending: 1,
+    accepted: 2,
+    rejected: 3,
+    expired: 4,
+  };
+  const sortedBoutiqueInvitations = [...boutiqueInvitations].sort((a, b) => {
+    const diff = (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9);
+    if (diff !== 0) return diff;
+    return (b.requestedAt || b.createdAt || '').localeCompare(a.requestedAt || a.createdAt || '');
+  });
+  const awaitingApprovalCount = boutiqueInvitations.filter(
+    (i) => i.status === 'awaiting_approval'
+  ).length;
+  const pendingBoutiqueInvitations = boutiqueInvitations.filter(
+    (i) => i.status === 'pending' || i.status === 'awaiting_approval'
+  );
 
   const handleRoleSelectForInvite = (role: UserRole) => {
     setInviteRole(role);
@@ -83,26 +137,35 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
 
   const handleSendInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inviteEmail || !inviteName) return;
+    if (!inviteName.trim() || !invitePhone.trim()) {
+      setInviteMsg({
+        type: 'error',
+        text: "Veuillez renseigner le nom complet et le numéro WhatsApp de l'employé.",
+      });
+      return;
+    }
     setIsSubmitting(true);
     setInviteMsg(null);
+    setCreatedInvitation(null);
 
     try {
       const res = await inviteEmployee({
-        email: inviteEmail,
-        name: inviteName,
+        name: inviteName.trim(),
+        phone: invitePhone.trim(),
+        email: inviteEmail.trim() || undefined,
         role: inviteRole,
         permissions: customPerms,
       });
 
       if (res && res.id) {
-        setInviteMsg({ type: 'success', text: `Invitation envoyée avec succès à ${res.name} pour ${currentBoutique.name} !` });
+        setCreatedInvitation(res);
+        setInviteMsg({
+          type: 'success',
+          text: `Code unique généré pour ${res.name} ! Envoyez-le maintenant via WhatsApp.`,
+        });
         setInviteEmail('');
+        setInvitePhone('');
         setInviteName('');
-        setTimeout(() => {
-          setActiveTab('invitations');
-          setInviteMsg(null);
-        }, 1200);
       } else {
         setInviteMsg({ type: 'error', text: "Erreur lors de la création de l'invitation" });
       }
@@ -113,9 +176,53 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
     }
   };
 
+  const handleApproveInvitation = async (invitationId: string) => {
+    setTeamFeedback(null);
+    setProcessingInvId(invitationId);
+    try {
+      await approveInvitation(invitationId);
+      setTeamFeedback({
+        type: 'success',
+        text: "Invitation validée ! L'employé est désormais membre actif de la boutique.",
+      });
+    } catch (err: any) {
+      setTeamFeedback({
+        type: 'error',
+        text: err?.message || "Impossible de valider cette invitation.",
+      });
+    } finally {
+      setProcessingInvId(null);
+    }
+  };
+
+  const handleRejectInvitation = async (invitationId: string) => {
+    setTeamFeedback(null);
+    setProcessingInvId(invitationId);
+    try {
+      await rejectInvitation(invitationId);
+      setTeamFeedback({
+        type: 'success',
+        text: "Demande d'accès refusée.",
+      });
+    } catch (err: any) {
+      setTeamFeedback({
+        type: 'error',
+        text: err?.message || "Impossible de refuser cette demande.",
+      });
+    } finally {
+      setProcessingInvId(null);
+    }
+  };
+
+  const handleCopyCode = (code: string) => {
+    navigator.clipboard?.writeText(code).catch(() => {});
+    setCopiedCode(code);
+    setTimeout(() => setCopiedCode(null), 2500);
+  };
+
   const handleCopyLink = (token: string) => {
-    const link = `${window.location.origin}?invite=${token}`;
-    navigator.clipboard.writeText(link);
+    const link = buildInvitationLink(token);
+    navigator.clipboard?.writeText(link).catch(() => {});
     setCopiedToken(token);
     setTimeout(() => setCopiedToken(null), 3000);
   };
@@ -234,14 +341,19 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
 
           <button
             onClick={() => setActiveTab('invitations')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold border-b-2 transition-all ${
+            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold border-b-2 transition-all whitespace-nowrap ${
               activeTab === 'invitations'
                 ? 'border-neutral-900 text-neutral-900 bg-white rounded-t-lg'
                 : 'border-transparent text-neutral-500 hover:text-neutral-900'
             }`}
           >
             <Mail className="w-4 h-4" />
-            Invitations en attente ({pendingBoutiqueInvitations.length})
+            <span>Invitations &amp; Demandes ({pendingBoutiqueInvitations.length})</span>
+            {awaitingApprovalCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500 text-white text-[10px] font-bold tabular-nums">
+                {awaitingApprovalCount} à valider
+              </span>
+            )}
           </button>
         </div>
 
@@ -276,6 +388,25 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
           {/* TAB 1: MEMBERS */}
           {activeTab === 'members' && (
             <div className="space-y-4">
+              {awaitingApprovalCount > 0 && (
+                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 text-xs text-amber-900">
+                    <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>
+                      <strong>{awaitingApprovalCount} demande{awaitingApprovalCount > 1 ? 's' : ''} d'accès</strong>{' '}
+                      en attente de votre validation.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('invitations')}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    Voir et valider
+                  </button>
+                </div>
+              )}
+
               <div className="flex items-center justify-between">
                 <p className="text-xs text-neutral-500">
                   Chaque membre dispose de permissions strictes pour protéger les données de {currentBoutique.name}.
@@ -283,7 +414,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
                 {canManage && (
                   <button
                     onClick={() => setActiveTab('invite')}
-                    className="px-3 py-1.5 bg-neutral-900 text-white rounded-xl text-xs font-semibold hover:bg-neutral-800 transition-colors flex items-center gap-1.5"
+                    className="px-3 py-1.5 bg-neutral-900 text-white rounded-xl text-xs font-semibold hover:bg-neutral-800 transition-colors flex items-center gap-1.5 cursor-pointer"
                   >
                     <UserPlus className="w-3.5 h-3.5" />
                     Nouvel employé
@@ -399,204 +530,436 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
             </div>
           )}
 
-          {/* TAB 2: INVITE EMPLOYEE */}
+          {/* TAB 2: INVITE EMPLOYEE VIA WHATSAPP CODE */}
           {activeTab === 'invite' && (
-            <form onSubmit={handleSendInvite} className="space-y-6">
-              {inviteMsg && (
-                <div
-                  className={`p-3 text-xs rounded-xl flex items-center gap-2 border ${
-                    inviteMsg.type === 'success'
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                      : 'bg-rose-50 border-rose-200 text-rose-800'
-                  }`}
-                >
-                  {inviteMsg.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-                  ) : (
-                    <AlertTriangle className="w-4 h-4 text-rose-600 flex-shrink-0" />
-                  )}
-                  {inviteMsg.text}
+            <div className="space-y-6">
+              {createdInvitation && (
+                <div className="p-5 rounded-2xl bg-emerald-50/80 border border-emerald-200 space-y-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                      <div>
+                        <h3 className="text-sm font-bold text-emerald-950">
+                          Code unique généré pour {createdInvitation.name}
+                        </h3>
+                        <p className="text-xs text-emerald-800 mt-0.5">
+                          Envoyez ce code sur WhatsApp. Une fois que l'employé saisit le code, vous devrez valider son accès dans l'onglet <strong>Invitations &amp; Demandes</strong>.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-white rounded-xl border border-emerald-200">
+                    <div>
+                      <span className="text-[10px] uppercase font-bold tracking-wider text-neutral-400 block">
+                        Code d'invitation unique
+                      </span>
+                      <span className="text-2xl font-mono font-black tracking-widest text-neutral-900 select-all">
+                        {createdInvitation.token}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyCode(createdInvitation.token)}
+                        className="px-3 py-2 rounded-lg border border-neutral-200 bg-white hover:bg-neutral-50 text-xs font-semibold text-neutral-800 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {copiedCode === createdInvitation.token ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            <span className="text-emerald-700">Copié</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5 text-neutral-500" />
+                            <span>Copier le code</span>
+                          </>
+                        )}
+                      </button>
+
+                      <a
+                        href={buildInvitationWhatsAppUrl({
+                          phone: createdInvitation.phone || '',
+                          name: createdInvitation.name,
+                          storeName: createdInvitation.storeName,
+                          role: createdInvitation.role,
+                          code: createdInvitation.token,
+                        })}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors shadow-xs"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                        <span>Envoyer sur WhatsApp</span>
+                      </a>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-emerald-900">
+                    <span className="flex items-center gap-1.5">
+                      <Phone className="w-3.5 h-3.5" />
+                      <strong className="font-mono">{createdInvitation.phone}</strong>
+                      {createdInvitation.email ? ` · ${createdInvitation.email}` : ' · Sans e-mail'}
+                    </span>
+
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyLink(createdInvitation.token)}
+                        className="font-semibold underline hover:text-emerald-950 cursor-pointer"
+                      >
+                        {copiedToken === createdInvitation.token ? 'Lien copié !' : 'Copier le lien direct'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreatedInvitation(null);
+                          setInviteMsg(null);
+                          setActiveTab('invitations');
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-neutral-900 text-white font-semibold hover:bg-neutral-800 cursor-pointer"
+                      >
+                        Voir les invitations
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <form onSubmit={handleSendInvite} className="space-y-6">
+                {inviteMsg && inviteMsg.type === 'error' && (
+                  <div className="p-3 text-xs rounded-xl flex items-center gap-2 border bg-rose-50 border-rose-200 text-rose-800">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 flex-shrink-0" />
+                    <span>{inviteMsg.text}</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                      Nom et prénom *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="Ex: Awa Ndiaye"
+                      value={inviteName}
+                      onChange={(e) => setInviteName(e.target.value)}
+                      className="w-full px-3 py-2 text-xs border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                      Numéro WhatsApp *
+                    </label>
+                    <input
+                      type="tel"
+                      required
+                      placeholder="Ex: +221 77 123 45 67"
+                      value={invitePhone}
+                      onChange={(e) => setInvitePhone(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                      E-mail <span className="font-normal text-neutral-400">(facultatif)</span>
+                    </label>
+                    <input
+                      type="email"
+                      placeholder="Optionnel"
+                      value={inviteEmail}
+                      onChange={(e) => setInviteEmail(e.target.value)}
+                      className="w-full px-3 py-2 text-xs border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Role Picker */}
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                    Nom et prénom de l'employé *
+                  <label className="block text-xs font-semibold text-neutral-700 mb-2">
+                    Sélectionner un rôle de base pour cet employé :
                   </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Ex: Awa Ndiaye"
-                    value={inviteName}
-                    onChange={(e) => setInviteName(e.target.value)}
-                    className="w-full px-3 py-2 text-xs border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
-                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {(['admin', 'manager', 'cashier', 'seller', 'stock_manager', 'delivery', 'accountant'] as UserRole[]).map((r) => {
+                      const cfg = ROLE_LABELS[r];
+                      if (!cfg) return null;
+                      const isSelected = inviteRole === r;
+                      return (
+                        <button
+                          key={r}
+                          type="button"
+                          onClick={() => handleRoleSelectForInvite(r)}
+                          className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                            isSelected
+                              ? 'border-neutral-900 bg-neutral-900 text-white shadow-md'
+                              : 'border-neutral-200 bg-white hover:border-neutral-300 text-neutral-800'
+                          }`}
+                        >
+                          <p className="text-xs font-bold">{cfg.badge}</p>
+                          <p className={`text-[11px] mt-1 line-clamp-2 ${isSelected ? 'text-neutral-300' : 'text-neutral-500'}`}>
+                            {cfg.description}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
+                {/* Granular Permission Checkboxes */}
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                    Adresse e-mail professionnelle *
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    placeholder="awa.couture@gmail.com"
-                    value={inviteEmail}
-                    onChange={(e) => setInviteEmail(e.target.value)}
-                    className="w-full px-3 py-2 text-xs border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
-                  />
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="text-xs font-semibold text-neutral-700">
+                      Permissions accordées ({customPerms.length} actives) :
+                    </label>
+                    <span className="text-[11px] text-neutral-500">
+                      Vous pouvez affiner les droits individuellement
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto p-2 bg-neutral-50 rounded-xl border border-neutral-200">
+                    {Object.entries(PERMISSION_LABELS).map(([key, info]) => {
+                      const isChecked = customPerms.includes(key as PermissionKey);
+                      return (
+                        <label
+                          key={key}
+                          className={`flex items-start gap-2.5 p-2 rounded-lg border cursor-pointer text-xs transition-colors ${
+                            isChecked
+                              ? 'bg-white border-neutral-900 text-neutral-900 shadow-xs'
+                              : 'bg-neutral-100/50 border-neutral-200 text-neutral-500 hover:bg-white'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleInvitePerm(key as PermissionKey)}
+                            className="mt-0.5 rounded text-neutral-900 focus:ring-neutral-900"
+                          />
+                          <div>
+                            <p className="font-semibold text-neutral-900">{info.name}</p>
+                            <p className="text-[10px] text-neutral-500">{info.category} · {info.description}</p>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
 
-              {/* Role Picker */}
-              <div>
-                <label className="block text-xs font-semibold text-neutral-700 mb-2">
-                  Sélectionner un rôle de base pour cet employé :
-                </label>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {(['admin', 'manager', 'cashier', 'stock_manager', 'accountant'] as UserRole[]).map((r) => {
-                    const cfg = ROLE_LABELS[r];
-                    const isSelected = inviteRole === r;
-                    return (
-                      <button
-                        key={r}
-                        type="button"
-                        onClick={() => handleRoleSelectForInvite(r)}
-                        className={`p-3 rounded-xl border text-left transition-all ${
-                          isSelected
-                            ? 'border-neutral-900 bg-neutral-900 text-white shadow-md'
-                            : 'border-neutral-200 bg-white hover:border-neutral-300 text-neutral-800'
-                        }`}
-                      >
-                        <p className="text-xs font-bold">{cfg.badge}</p>
-                        <p className={`text-[11px] mt-1 line-clamp-2 ${isSelected ? 'text-neutral-300' : 'text-neutral-500'}`}>
-                          {cfg.description}
-                        </p>
-                      </button>
-                    );
-                  })}
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-neutral-100">
+                  <p className="text-[11px] text-neutral-500">
+                    Un code unique sera généré. L'employé ne rejoint la boutique qu'après votre validation.
+                  </p>
+                  <button
+                    type="submit"
+                    disabled={isSubmitting}
+                    className="px-6 py-2.5 bg-neutral-900 text-white rounded-xl text-xs font-semibold hover:bg-neutral-800 transition-colors shadow-sm disabled:opacity-50 flex items-center gap-2 cursor-pointer"
+                  >
+                    <MessageCircle className="w-4 h-4 text-emerald-400" />
+                    {isSubmitting ? 'Génération du code...' : 'Générer le code WhatsApp'}
+                  </button>
                 </div>
-              </div>
-
-              {/* Granular Permission Checkboxes */}
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <label className="text-xs font-semibold text-neutral-700">
-                    Permissions accordées ({customPerms.length} actives) :
-                  </label>
-                  <span className="text-[11px] text-neutral-500">
-                    Vous pouvez affiner les droits individuellement
-                  </span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto p-2 bg-neutral-50 rounded-xl border border-neutral-200">
-                  {Object.entries(PERMISSION_LABELS).map(([key, info]) => {
-                    const isChecked = customPerms.includes(key as PermissionKey);
-                    return (
-                      <label
-                        key={key}
-                        className={`flex items-start gap-2.5 p-2 rounded-lg border cursor-pointer text-xs transition-colors ${
-                          isChecked
-                            ? 'bg-white border-neutral-900 text-neutral-900 shadow-xs'
-                            : 'bg-neutral-100/50 border-neutral-200 text-neutral-500 hover:bg-white'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => toggleInvitePerm(key as PermissionKey)}
-                          className="mt-0.5 rounded text-neutral-900 focus:ring-neutral-900"
-                        />
-                        <div>
-                          <p className="font-semibold text-neutral-900">{info.name}</p>
-                          <p className="text-[10px] text-neutral-500">{info.category} · {info.description}</p>
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="flex justify-end pt-3 border-t border-neutral-100">
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="px-6 py-2.5 bg-neutral-900 text-white rounded-xl text-xs font-semibold hover:bg-neutral-800 transition-colors shadow-sm disabled:opacity-50 flex items-center gap-2"
-                >
-                  <UserPlus className="w-4 h-4" />
-                  {isSubmitting ? 'Génération...' : "Envoyer l'invitation"}
-                </button>
-              </div>
-            </form>
+              </form>
+            </div>
           )}
 
-          {/* TAB 3: PENDING INVITATIONS */}
+          {/* TAB 3: PENDING INVITATIONS & OWNER VALIDATION */}
           {activeTab === 'invitations' && (
             <div className="space-y-4">
               <p className="text-xs text-neutral-500">
-                Les invitations génèrent un lien sécurisé à usage unique pour rejoindre {currentBoutique.name}.
+                Suivez les codes envoyés sur WhatsApp et validez les demandes d'accès pour intégrer vos employés à {currentBoutique.name}.
               </p>
 
-              {boutiqueInvitations.length === 0 ? (
+              {sortedBoutiqueInvitations.length === 0 ? (
                 <div className="p-8 text-center bg-neutral-50 border border-dashed border-neutral-300 rounded-2xl">
                   <Mail className="w-8 h-8 text-neutral-400 mx-auto mb-2" />
-                  <p className="text-xs font-semibold text-neutral-700">Aucune invitation en attente</p>
-                  <p className="text-xs text-neutral-500 mt-1">Invitez des collaborateurs pour agrandir votre équipe.</p>
+                  <p className="text-xs font-semibold text-neutral-700">Aucune invitation ou demande</p>
+                  <p className="text-xs text-neutral-500 mt-1">Créez une invitation WhatsApp pour générer un code unique.</p>
                 </div>
               ) : (
                 <div className="divide-y divide-neutral-100 border border-neutral-200 rounded-2xl overflow-hidden bg-white">
-                  {boutiqueInvitations.map((inv) => (
-                    <div key={inv.id} className="p-4 flex items-center justify-between hover:bg-neutral-50/50">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-bold text-neutral-900">{inv.name}</span>
-                          <span className="text-[11px] text-neutral-500">({inv.email})</span>
-                          <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                            {ROLE_LABELS[inv.role]?.label}
-                          </span>
-                          <span className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
-                            inv.status === 'accepted'
-                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                              : 'bg-amber-50 text-amber-800 border-amber-200'
-                          }`}>
-                            {inv.status === 'accepted' ? 'Acceptée' : 'En attente'}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-neutral-500 mt-1">
-                          Invité par {inv.invitedBy} · Expire le {inv.expiresAt} · {inv.permissions.length} permissions
-                        </p>
-                      </div>
+                  {sortedBoutiqueInvitations.map((inv) => {
+                    const isAwaiting = inv.status === 'awaiting_approval';
+                    const isPending = inv.status === 'pending';
+                    const isAccepted = inv.status === 'accepted';
+                    const isRejected = inv.status === 'rejected';
+                    const isBusy = processingInvId === inv.id;
+                    const waUrl = buildInvitationWhatsAppUrl({
+                      phone: inv.phone || '',
+                      name: inv.name,
+                      storeName: inv.storeName || currentBoutique.name,
+                      role: inv.role,
+                      code: inv.token,
+                    });
 
-                      <div className="flex items-center gap-2">
-                        {inv.status === 'pending' && (
-                          <button
-                            onClick={() => handleCopyLink(inv.token)}
-                            className="px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 hover:bg-neutral-100 text-neutral-700 flex items-center gap-1.5 transition-colors"
-                          >
-                            {copiedToken === inv.token ? (
+                    return (
+                      <div
+                        key={inv.id}
+                        className={`p-4 flex flex-col gap-3 transition-colors ${
+                          isAwaiting ? 'bg-amber-50/60' : 'hover:bg-neutral-50/50'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-bold text-neutral-900">{inv.name}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyCode(inv.token)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-neutral-100 hover:bg-neutral-200 border border-neutral-200 font-mono text-[11px] font-bold text-neutral-800 cursor-pointer"
+                                title="Copier le code unique"
+                              >
+                                <span>{inv.token}</span>
+                                {copiedCode === inv.token ? (
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3 h-3 text-neutral-400" />
+                                )}
+                              </button>
+                              <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                {ROLE_LABELS[inv.role]?.label || inv.role}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                                  isAwaiting
+                                    ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                    : isAccepted
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : isRejected
+                                    ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                    : 'bg-neutral-100 text-neutral-700 border-neutral-200'
+                                }`}
+                              >
+                                {isAwaiting
+                                  ? 'À valider'
+                                  : isAccepted
+                                  ? 'Validée'
+                                  : isRejected
+                                  ? 'Refusée'
+                                  : 'Code envoyé'}
+                              </span>
+                            </div>
+
+                            <p className="text-[11px] text-neutral-500 flex items-center gap-1.5 flex-wrap">
+                              {inv.phone && (
+                                <span className="font-mono text-neutral-700">{inv.phone}</span>
+                              )}
+                              <span>·</span>
+                              <span>{inv.email ? inv.email : 'Sans e-mail'}</span>
+                              <span>·</span>
+                              <span>Invité par {inv.invitedBy}</span>
+                              <span>·</span>
+                              <span>{inv.permissions.length} permissions</span>
+                            </p>
+
+                            {isAwaiting && (
+                              <div className="mt-2 p-2.5 rounded-lg bg-white border border-amber-200 text-[11px] text-neutral-700 flex items-center gap-2 flex-wrap">
+                                <ShieldCheck className="w-4 h-4 text-amber-600 shrink-0" />
+                                <span>
+                                  Demande soumise par{' '}
+                                  <strong className="text-neutral-900">
+                                    {inv.requestedByName || 'Employé'}
+                                  </strong>
+                                  {inv.requestedByPhone ? ` (${inv.requestedByPhone})` : ''}
+                                  {inv.requestedByEmail ? ` · ${inv.requestedByEmail}` : ''}
+                                </span>
+                              </div>
+                            )}
+
+                            {isAccepted && inv.approvedBy && (
+                              <p className="text-[11px] text-emerald-700 font-medium">
+                                Validée par {inv.approvedBy}
+                                {inv.approvedAt ? ` le ${inv.approvedAt.substring(0, 10)}` : ''}
+                              </p>
+                            )}
+
+                            {isRejected && inv.rejectedBy && (
+                              <p className="text-[11px] text-rose-700 font-medium">
+                                Refusée par {inv.rejectedBy}
+                                {inv.rejectedAt ? ` le ${inv.rejectedAt.substring(0, 10)}` : ''}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {isAwaiting && (
+                              canApproveRequests ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => handleApproveInvitation(inv.id)}
+                                    className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                                  >
+                                    {isBusy ? (
+                                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Check className="w-3.5 h-3.5" />
+                                    )}
+                                    <span>Valider l'accès</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => handleRejectInvitation(inv.id)}
+                                    className="px-3 py-1.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                    <span>Refuser</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="text-[11px] text-amber-800 italic">
+                                  Validation réservée au propriétaire
+                                </span>
+                              )
+                            )}
+
+                            {isPending && (
                               <>
-                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                                <span className="text-emerald-700 font-semibold">Lien copié</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="w-3.5 h-3.5 text-neutral-500" />
-                                <span>Copier lien d'invitation</span>
+                                <a
+                                  href={waUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1.5 transition-colors"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                  <span>WhatsApp</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyLink(inv.token)}
+                                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 hover:bg-neutral-100 text-neutral-700 flex items-center gap-1.5 transition-colors cursor-pointer"
+                                >
+                                  {copiedToken === inv.token ? (
+                                    <>
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                      <span className="text-emerald-700 font-semibold">Copié</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3.5 h-3.5 text-neutral-500" />
+                                      <span>Lien</span>
+                                    </>
+                                  )}
+                                </button>
                               </>
                             )}
-                          </button>
-                        )}
 
-                        <button
-                          onClick={() => handleCancelInvitation(inv.id)}
-                          className="p-1.5 rounded-lg border border-neutral-200 text-neutral-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
-                          title="Annuler l'invitation"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCancelInvitation(inv.id)}
+                              className="p-1.5 rounded-lg border border-neutral-200 text-neutral-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                              title="Supprimer l'invitation"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

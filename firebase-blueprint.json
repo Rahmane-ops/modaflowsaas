@@ -203,23 +203,52 @@
     },
     "StoreInvitation": {
       "title": "StoreInvitation",
-      "description": "Boutique-scoped team invitation token and permissions",
+      "description": "Boutique-scoped team invitation code, optional email, WhatsApp phone, permissions, and owner approval workflow",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "storeId": { "type": "string", "maxLength": 128 },
         "storeName": { "type": "string", "maxLength": 120 },
         "email": { "type": "string", "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 50 },
         "name": { "type": "string", "maxLength": 120 },
         "role": { "type": "string", "enum": ["admin", "manager", "cashier", "seller", "stock_manager", "delivery", "accountant"] },
         "permissions": { "type": "array" },
         "token": { "type": "string", "maxLength": 128 },
         "expiresAt": { "type": "string", "maxLength": 50 },
-        "status": { "type": "string", "enum": ["pending", "accepted", "expired"] },
+        "status": { "type": "string", "enum": ["pending", "awaiting_approval", "accepted", "rejected", "expired"] },
         "invitedBy": { "type": "string", "maxLength": 120 },
-        "createdAt": { "type": "string", "maxLength": 50 }
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "requestedByUserId": { "type": "string", "maxLength": 128 },
+        "requestedByName": { "type": "string", "maxLength": 120 },
+        "requestedByEmail": { "type": "string", "maxLength": 150 },
+        "requestedByPhone": { "type": "string", "maxLength": 50 },
+        "requestedAt": { "type": "string", "maxLength": 50 },
+        "approvedAt": { "type": "string", "maxLength": 50 },
+        "approvedBy": { "type": "string", "maxLength": 120 },
+        "rejectedAt": { "type": "string", "maxLength": 50 },
+        "rejectedBy": { "type": "string", "maxLength": 120 }
       },
-      "required": ["id", "storeId", "email", "role", "token", "status"]
+      "required": ["id", "storeId", "name", "role", "token", "status"]
+    },
+    "InvitationCodeLookup": {
+      "title": "InvitationCodeLookup",
+      "description": "Non-PII invitation code lookup record keyed by normalized code for WhatsApp join requests",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 64 },
+        "invitationId": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "storeName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "manager", "cashier", "seller", "stock_manager", "delivery", "accountant"] },
+        "status": { "type": "string", "enum": ["pending", "awaiting_approval", "accepted", "rejected", "expired"] },
+        "expiresAt": { "type": "string", "maxLength": 50 },
+        "requestedByUserId": { "type": "string", "maxLength": 128 },
+        "requestedAt": { "type": "string", "maxLength": 50 },
+        "approvedAt": { "type": "string", "maxLength": 50 },
+        "rejectedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["code", "invitationId", "storeId", "role", "status"]
     },
     "StoreCategory": {
       "title": "StoreCategory",
@@ -461,6 +490,10 @@
     "/store_invitations/{invitationId}": {
       "schema": { "$ref": "#/entities/StoreInvitation" },
       "description": "Boutique team invitations"
+    },
+    "/invitation_codes/{code}": {
+      "schema": { "$ref": "#/entities/InvitationCodeLookup" },
+      "description": "Non-PII invitation code lookup documents for code-based join requests (no list access)"
     },
     "/store_categories/{categoryId}": {
       "schema": { "$ref": "#/entities/StoreCategory" },

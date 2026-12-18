@@ -153,6 +153,10 @@ import {
   deleteStoreMemberFromFirestore,
   saveInvitationToFirestore,
   deleteInvitationFromFirestore,
+  lookupInvitationCodeFromFirestore,
+  submitInvitationJoinRequestAtomic,
+  approveInvitationAtomic,
+  rejectInvitationAtomic,
   findInvitationByTokenFromFirestore,
   saveUserProfileToFirestore,
   getUserProfileFromFirestore,
@@ -161,6 +165,12 @@ import {
   verifyFirestoreSyncConnection,
   sanitizeForFirestore,
 } from '../services/firestoreService';
+import {
+  generateInvitationCode,
+  isInvitationExpired,
+  isValidWhatsAppPhone,
+  normalizeInvitationCode,
+} from '../utils/invitationUtils';
 
 interface CartItem extends OrderItem {}
 
@@ -257,11 +267,32 @@ interface StoreContextType {
   getRolePermissionsConfig: (role: UserRole) => RoleConfig | undefined;
   storeMembers: StoreMember[];
   invitations: StoreInvitation[];
-  inviteEmployee: (data: { email: string; name: string; role: UserRole; permissions: PermissionKey[] }) => Promise<StoreInvitation>;
+  inviteEmployee: (data: {
+    email?: string;
+    phone: string;
+    name: string;
+    role: UserRole;
+    permissions: PermissionKey[];
+  }) => Promise<StoreInvitation>;
   updateMemberRoleAndPermissions: (memberId: string, role: UserRole, permissions: PermissionKey[]) => Promise<void>;
   toggleMemberStatus: (memberId: string) => Promise<void>;
   removeMember: (memberId: string) => Promise<void>;
   cancelInvitation: (invitationId: string) => Promise<void>;
+  approveInvitation: (invitationId: string) => Promise<void>;
+  rejectInvitation: (invitationId: string) => Promise<void>;
+  requestJoinWithInvitation: (
+    code: string,
+    applicant?: { name?: string; phone?: string }
+  ) => Promise<{
+    success: boolean;
+    status?: StoreInvitation['status'];
+    invitationCode?: string;
+    storeId?: string;
+    storeName?: string;
+    role?: UserRole;
+    message: string;
+  }>;
+  finalizeApprovedBoutiqueAccess: (storeId: string) => Promise<boolean>;
   acceptInvitation: (token: string) => Promise<{ success: boolean; message: string }>;
 
   // Auth modal management
@@ -5183,12 +5214,32 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // 11. GESTION DES RÔLES ET PERMISSIONS PAR LE PROPRIÉTAIRE (Section 4 RBAC)
   // --------------------------------------------------------------------------
 
-  const inviteEmployee = async (data: { email: string; name: string; role: UserRole; permissions: PermissionKey[] }) => {
+  const inviteEmployee = async (data: {
+    email?: string;
+    phone: string;
+    name: string;
+    role: UserRole;
+    permissions: PermissionKey[];
+  }) => {
     if (!hasPermission('members.invite')) {
       throw new Error("PERMISSION_DENIED : Vous n'avez pas l'autorisation d'inviter des collaborateurs (permission 'members.invite' requise).");
     }
     if (!currentBoutique?.id) {
       throw new Error("Aucune boutique active n'est sélectionnée.");
+    }
+
+    const cleanName = data.name.trim();
+    const cleanPhone = data.phone.trim();
+    const cleanEmail = (data.email || '').trim().toLowerCase();
+
+    if (!cleanName) {
+      throw new Error("Veuillez renseigner le nom de l'employé.");
+    }
+    if (!isValidWhatsAppPhone(cleanPhone)) {
+      throw new Error("Veuillez renseigner un numéro WhatsApp valide (ex: +221 77 123 45 67).");
+    }
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error("L'adresse e-mail saisie est invalide.");
     }
 
     // Inviolable: aucun utilisateur ne peut devenir owner ou platform_admin depuis l'interface ordinaire
@@ -5201,16 +5252,26 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       (p) => !['store.billing', 'manage_subscription'].includes(p)
     );
 
-    const token = generateSecureToken(16);
+    // Générer un code unique court adapté à WhatsApp (ex: MF-7K4P9X)
+    let code = generateInvitationCode(6);
+    if (firebaseUser) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const existing = await lookupInvitationCodeFromFirestore(code);
+        if (!existing) break;
+        code = generateInvitationCode(6);
+      }
+    }
+
     const newInvitation: StoreInvitation = {
       id: `inv-${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       storeId: currentBoutique.id,
       storeName: currentBoutique.name,
-      email: data.email.trim().toLowerCase(),
-      name: data.name.trim(),
+      email: cleanEmail,
+      phone: cleanPhone,
+      name: cleanName,
       role: data.role,
       permissions: sanitizedPermissions,
-      token,
+      token: code,
       expiresAt: new Date(Date.now() + 7 * 86400000).toISOString(),
       status: 'pending',
       invitedBy: currentUser.name,
@@ -5219,6 +5280,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     await saveInvitationToFirestore(newInvitation);
     setInvitations((prev) => [newInvitation, ...prev.filter((i) => i.id !== newInvitation.id)]);
+
+    const log: AuditLog = {
+      id: `log-inv-create-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: formatLocalDateTime(new Date()).dateTime,
+      actorName: currentUser.name,
+      role: resolveEffectiveBoutiqueAccess(currentBoutique.id).effectiveRole,
+      action: 'Invitation WhatsApp créée',
+      details: `${cleanName} (${cleanPhone}${cleanEmail ? ` · ${cleanEmail}` : ''}) · Rôle ${data.role} · Code ${code}`,
+      boutiqueId: currentBoutique.id,
+    };
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+    if (firebaseUser) {
+      saveAuditLogToFirestore(log).catch(() => {});
+    }
+
     return newInvitation;
   };
 
@@ -5316,66 +5392,359 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!hasPermission('members.invite')) {
       throw new Error("PERMISSION_DENIED : Permission requise.");
     }
-    await deleteInvitationFromFirestore(invitationId);
+    const target = invitations.find((i) => i.id === invitationId);
+    await deleteInvitationFromFirestore(invitationId, target?.token);
     setInvitations((prev) => prev.filter((i) => i.id !== invitationId));
   };
 
-  const acceptInvitation = async (token: string) => {
-    const cleanToken = token.trim();
-    let inv = invitations.find((i) => i.token === cleanToken && i.status === 'pending') || null;
-    if (!inv && auth.currentUser) {
-      inv = await findInvitationByTokenFromFirestore(cleanToken, auth.currentUser.email);
-    }
+  const approveInvitation = async (invitationId: string) => {
+    const inv = invitations.find((i) => i.id === invitationId && i.storeId === currentBoutique.id);
     if (!inv) {
-      return { success: false, message: "Code d'invitation invalide ou déjà utilisé." };
+      throw new Error("Invitation introuvable pour cette boutique.");
+    }
+    const { effectiveRole, isOwnerOrAdmin } = resolveEffectiveBoutiqueAccess(inv.storeId);
+    if (!isOwnerOrAdmin) {
+      throw new Error(
+        `PERMISSION_DENIED : Seul le propriétaire ou un administrateur peut valider une demande d'accès (rôle actuel : ${effectiveRole}).`
+      );
+    }
+    if (inv.status !== 'awaiting_approval' || !inv.requestedByUserId) {
+      throw new Error("Cette invitation n'a pas encore été demandée par l'employé.");
     }
     if (['owner', 'superadmin', 'platform_admin'].includes(inv.role)) {
-      return { success: false, message: "Ce rôle ne peut pas être attribué par invitation." };
+      throw new Error("VIOLATION_SÉCURITÉ : Rôle privilégié non autorisé par invitation.");
     }
 
-    if (auth.currentUser && currentUser.id !== 'guest') {
-      const uid = auth.currentUser.uid;
-      const newMember: StoreMember = {
-        id: `mem-${inv.storeId}-${uid}`,
-        storeId: inv.storeId,
-        userId: uid,
-        name: currentUser.name || inv.name,
-        email: (auth.currentUser.email || currentUser.email || inv.email).trim().toLowerCase(),
-        phone: currentUser.phone || '+221 77 000 00 00',
-        role: inv.role,
-        title: inv.role,
-        avatar: currentUser.avatar || '👤',
-        customPermissions: inv.permissions,
-        status: 'active',
-        joinedAt: new Date().toISOString().substring(0, 10),
-        invitationId: inv.id,
-      };
+    const sanitizedPermissions = (inv.permissions || []).filter(
+      (p) => !['store.billing', 'manage_subscription'].includes(p)
+    );
+    const approvedAt = new Date().toISOString();
+    const newMember: StoreMember = {
+      id: `mem-${inv.storeId}-${inv.requestedByUserId}`,
+      storeId: inv.storeId,
+      userId: inv.requestedByUserId,
+      name: (inv.requestedByName || inv.name).trim(),
+      email: (inv.requestedByEmail || inv.email || '').trim().toLowerCase(),
+      phone: (inv.requestedByPhone || inv.phone || '').trim(),
+      role: inv.role,
+      title: inv.role,
+      avatar: '👤',
+      customPermissions: sanitizedPermissions,
+      status: 'active',
+      joinedAt: approvedAt.substring(0, 10),
+      invitationId: inv.id,
+    };
 
-      const acceptedInv: StoreInvitation = { ...inv, status: 'accepted' };
-      // Ordre critique : créer d'abord le membre tant que l'invitation est 'pending' (vérifié par firestore.rules)
-      await saveStoreMemberToFirestore(newMember);
-      await saveInvitationToFirestore(acceptedInv);
+    const acceptedInv: StoreInvitation = {
+      ...inv,
+      status: 'accepted',
+      approvedAt,
+      approvedBy: currentUser.name,
+    };
 
-      setStoreMembers((prev) => [newMember, ...prev.filter((m) => m.id !== newMember.id)]);
-      setInvitations((prev) => prev.map((i) => (i.id === acceptedInv.id ? acceptedInv : i)));
+    await approveInvitationAtomic(inv, newMember, currentUser.name, approvedAt);
+    setStoreMembers((prev) => [newMember, ...prev.filter((m) => m.id !== newMember.id)]);
+    setInvitations((prev) => prev.map((i) => (i.id === acceptedInv.id ? acceptedInv : i)));
 
-      const updatedUser: UserAccount = {
-        ...currentUser,
-        boutiqueId: inv.storeId,
-        storeIds: Array.from(new Set([...(currentUser.storeIds || []), inv.storeId])),
-      };
-      setCurrentUserState(updatedUser);
+    const log: AuditLog = {
+      id: `log-inv-ok-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: formatLocalDateTime(new Date()).dateTime,
+      actorName: currentUser.name,
+      role: effectiveRole,
+      action: 'Invitation employé validée',
+      details: `${newMember.name} (${newMember.phone || newMember.email}) a rejoint ${currentBoutique.name} en tant que ${newMember.role} (code ${inv.token})`,
+      boutiqueId: inv.storeId,
+    };
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+    if (firebaseUser) {
+      saveAuditLogToFirestore(log).catch(() => {});
+    }
+  };
+
+  const rejectInvitation = async (invitationId: string) => {
+    const inv = invitations.find((i) => i.id === invitationId && i.storeId === currentBoutique.id);
+    if (!inv) {
+      throw new Error("Invitation introuvable pour cette boutique.");
+    }
+    const { effectiveRole, isOwnerOrAdmin } = resolveEffectiveBoutiqueAccess(inv.storeId);
+    if (!isOwnerOrAdmin) {
+      throw new Error(
+        `PERMISSION_DENIED : Seul le propriétaire ou un administrateur peut refuser une demande d'accès (rôle actuel : ${effectiveRole}).`
+      );
+    }
+    const rejectedAt = new Date().toISOString();
+    const rejectedInv: StoreInvitation = {
+      ...inv,
+      status: 'rejected',
+      rejectedAt,
+      rejectedBy: currentUser.name,
+    };
+
+    await rejectInvitationAtomic(inv, currentUser.name, rejectedAt);
+    setInvitations((prev) => prev.map((i) => (i.id === rejectedInv.id ? rejectedInv : i)));
+
+    const log: AuditLog = {
+      id: `log-inv-rej-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: formatLocalDateTime(new Date()).dateTime,
+      actorName: currentUser.name,
+      role: effectiveRole,
+      action: 'Demande invitation refusée',
+      details: `Demande refusée pour ${inv.requestedByName || inv.name} (code ${inv.token})`,
+      boutiqueId: inv.storeId,
+    };
+    setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+    if (firebaseUser) {
+      saveAuditLogToFirestore(log).catch(() => {});
+    }
+  };
+
+  const finalizeApprovedBoutiqueAccess = async (storeId: string): Promise<boolean> => {
+    if (!auth.currentUser || !storeId) return false;
+    const uid = auth.currentUser.uid;
+    const userEmail = (auth.currentUser.email || currentUser.email || '').trim().toLowerCase();
+
+    let memberRole: UserRole = 'seller';
+    let memberName = auth.currentUser.displayName || (currentUser.id !== 'guest' ? currentUser.name : userEmail.split('@')[0]) || 'Employé';
+    let memberPhone = auth.currentUser.phoneNumber || (currentUser.id !== 'guest' ? currentUser.phone : '') || '';
+    try {
+      const mSnap = await getDoc(doc(db, 'boutiques', storeId, 'members', uid));
+      if (mSnap.exists()) {
+        const mData = mSnap.data() as Partial<StoreMember>;
+        if (mData.role && !['owner', 'superadmin', 'platform_admin'].includes(mData.role)) {
+          memberRole = mData.role;
+        }
+        if (mData.name) memberName = mData.name;
+        if (mData.phone) memberPhone = mData.phone;
+      }
+    } catch {}
+
+    let existingProfile: UserAccount | null = null;
+    try {
+      existingProfile = await getUserProfileFromFirestore(uid);
+    } catch {}
+
+    const baseUser: UserAccount =
+      existingProfile ||
+      (currentUser.id === uid
+        ? currentUser
+        : {
+            id: uid,
+            name: memberName,
+            email: userEmail,
+            phone: memberPhone,
+            role: memberRole,
+            title: memberRole,
+            avatar: '👤',
+            status: 'active',
+            emailVerified: Boolean(auth.currentUser.emailVerified),
+            createdAt: new Date().toISOString().substring(0, 10),
+            boutiqueId: storeId,
+            storeIds: [storeId],
+          });
+
+    const updatedUser: UserAccount = {
+      ...baseUser,
+      id: uid,
+      email: baseUser.email || userEmail,
+      name: baseUser.name || memberName,
+      phone: baseUser.phone || memberPhone,
+      boutiqueId: storeId,
+      storeIds: Array.from(new Set([...(baseUser.storeIds || []), storeId])),
+    };
+
+    setCurrentUserState(updatedUser);
+    setIsLoggedIn(true);
+    try {
       await saveUserProfileToFirestore(updatedUser);
+    } catch (err) {
+      console.warn('[finalizeApprovedBoutiqueAccess] Notice saving user profile:', err);
+    }
 
-      const joinedBtqs = await findBoutiquesByEmailOrId(updatedUser.email, uid);
-      if (joinedBtqs.length > 0) {
-        setBoutiques(joinedBtqs);
-        const target = joinedBtqs.find((b) => b.id === inv!.storeId);
-        if (target) setCurrentBoutique(target);
+    const joinedBtqs = await findBoutiquesByEmailOrId(userEmail, uid);
+    if (joinedBtqs.length > 0) {
+      setBoutiques(joinedBtqs);
+      const target = joinedBtqs.find((b) => b.id === storeId);
+      if (target) {
+        setCurrentBoutique(target);
+        setIsLandingPage(false);
+        return true;
       }
     }
+    try {
+      const bSnap = await getDoc(doc(db, 'boutiques', storeId));
+      if (bSnap.exists()) {
+        const target = { ...(bSnap.data() as BoutiqueTenant), id: bSnap.id };
+        setBoutiques((prev) => [target, ...prev.filter((b) => b.id !== target.id)]);
+        setCurrentBoutique(target);
+        setIsLandingPage(false);
+        return true;
+      }
+    } catch {}
+    return false;
+  };
 
-    return { success: true, message: `Bienvenue dans l'équipe de ${inv.storeName} !` };
+  const requestJoinWithInvitation = async (
+    rawCode: string,
+    applicant?: { name?: string; phone?: string }
+  ): Promise<{
+    success: boolean;
+    status?: StoreInvitation['status'];
+    invitationCode?: string;
+    storeId?: string;
+    storeName?: string;
+    role?: UserRole;
+    message: string;
+  }> => {
+    const cleanCode = normalizeInvitationCode(rawCode);
+    if (!cleanCode || cleanCode.length < 4) {
+      return {
+        success: false,
+        message: "Veuillez saisir un code d'invitation valide (ex: MF-7K4P9X).",
+      };
+    }
+
+    if (!auth.currentUser) {
+      return {
+        success: false,
+        invitationCode: cleanCode,
+        message: "Connectez-vous ou créez votre compte avant d'envoyer votre demande d'accès.",
+      };
+    }
+
+    const uid = auth.currentUser.uid;
+    const lookup = await lookupInvitationCodeFromFirestore(cleanCode);
+    if (!lookup) {
+      return {
+        success: false,
+        message: "Code d'invitation introuvable ou supprimé. Vérifiez le code reçu sur WhatsApp.",
+      };
+    }
+
+    if (isInvitationExpired(lookup.expiresAt) && lookup.status === 'pending') {
+      return {
+        success: false,
+        status: 'expired',
+        invitationCode: cleanCode,
+        message: "Ce code d'invitation a expiré. Demandez un nouveau code au propriétaire.",
+      };
+    }
+
+    if (['owner', 'superadmin', 'platform_admin'].includes(lookup.role)) {
+      return {
+        success: false,
+        message: "Ce rôle ne peut pas être attribué par invitation.",
+      };
+    }
+
+    // Si déjà demandée par cet utilisateur
+    if (lookup.status === 'awaiting_approval') {
+      if (lookup.requestedByUserId === uid) {
+        return {
+          success: true,
+          status: 'awaiting_approval',
+          invitationCode: cleanCode,
+          storeId: lookup.storeId,
+          storeName: lookup.storeName,
+          role: lookup.role,
+          message: `Votre demande pour ${lookup.storeName} est bien enregistrée et attend la validation du propriétaire.`,
+        };
+      }
+      return {
+        success: false,
+        message: "Ce code est déjà en cours de validation pour un autre compte.",
+      };
+    }
+
+    // Si déjà validée par le propriétaire pour cet utilisateur
+    if (lookup.status === 'accepted') {
+      if (lookup.requestedByUserId === uid) {
+        await finalizeApprovedBoutiqueAccess(lookup.storeId);
+        return {
+          success: true,
+          status: 'accepted',
+          invitationCode: cleanCode,
+          storeId: lookup.storeId,
+          storeName: lookup.storeName,
+          role: lookup.role,
+          message: `Accès validé ! Bienvenue dans l'équipe de ${lookup.storeName}.`,
+        };
+      }
+      return {
+        success: false,
+        message: "Ce code d'invitation a déjà été utilisé.",
+      };
+    }
+
+    if (lookup.status === 'rejected') {
+      return {
+        success: false,
+        status: 'rejected',
+        invitationCode: cleanCode,
+        storeName: lookup.storeName,
+        message: "Cette demande d'accès a été refusée par le propriétaire.",
+      };
+    }
+
+    // Statut 'pending' : envoyer la demande pour validation du propriétaire
+    const requestedAt = new Date().toISOString();
+    const applicantName = (
+      applicant?.name ||
+      (currentUser.id !== 'guest' ? currentUser.name : '') ||
+      auth.currentUser.displayName ||
+      auth.currentUser.email?.split('@')[0] ||
+      ''
+    ).trim();
+    const applicantEmail = (
+      auth.currentUser.email ||
+      (currentUser.id !== 'guest' ? currentUser.email : '') ||
+      ''
+    ).trim().toLowerCase();
+    const applicantPhone = (
+      applicant?.phone ||
+      (currentUser.id !== 'guest' ? currentUser.phone : '') ||
+      auth.currentUser.phoneNumber ||
+      ''
+    ).trim();
+
+    try {
+      await submitInvitationJoinRequestAtomic({
+        code: cleanCode,
+        invitationId: lookup.invitationId,
+        requestedByUserId: uid,
+        requestedByName: applicantName,
+        requestedByEmail: applicantEmail,
+        requestedByPhone: applicantPhone,
+        requestedAt,
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.toLowerCase().includes('permission')) {
+        return {
+          success: false,
+          message:
+            "Demande refusée : si le propriétaire a renseigné une adresse e-mail précise, vous devez vous connecter avec cette même adresse.",
+        };
+      }
+      return {
+        success: false,
+        message: msg || "Impossible d'envoyer la demande d'accès. Réessayez.",
+      };
+    }
+
+    return {
+      success: true,
+      status: 'awaiting_approval',
+      invitationCode: cleanCode,
+      storeId: lookup.storeId,
+      storeName: lookup.storeName,
+      role: lookup.role,
+      message: `Demande envoyée pour ${lookup.storeName} ! Votre accès sera actif dès validation par le propriétaire.`,
+    };
+  };
+
+  const acceptInvitation = async (token: string) => {
+    const res = await requestJoinWithInvitation(token);
+    return { success: res.success, message: res.message };
   };
 
   // ==========================================
@@ -6258,6 +6627,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         toggleMemberStatus,
         removeMember,
         cancelInvitation,
+        approveInvitation,
+        rejectInvitation,
+        requestJoinWithInvitation,
+        finalizeApprovedBoutiqueAccess,
         acceptInvitation,
         authModalOpen,
         setAuthModalOpen,

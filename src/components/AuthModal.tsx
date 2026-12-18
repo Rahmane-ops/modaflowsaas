@@ -29,8 +29,10 @@ import {
   Globe,
   Copy
 } from 'lucide-react';
-import { UserRole, UserAccount } from '../types';
+import { UserRole, UserAccount, InvitationCodeLookup } from '../types';
 import { ROLE_LABELS } from '../services/securityService';
+import { subscribeToInvitationCode } from '../services/firestoreService';
+import { normalizeInvitationCode } from '../utils/invitationUtils';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -53,13 +55,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     signInWithGoogle,
     logoutUser,
     isLoggedIn,
+    firebaseUser,
     isSuperAdmin,
     isSuperAdminViewOpen,
     setIsSuperAdminViewOpen,
     registerUser,
     requestPasswordReset,
     resetPasswordWithToken,
-    acceptInvitation,
+    requestJoinWithInvitation,
+    finalizeApprovedBoutiqueAccess,
     lockedUntil,
     authModalInitialTab,
     selectedPlanForRegister,
@@ -173,8 +177,35 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [copiedDomain, setCopiedDomain] = useState(false);
 
   // Join invitation state
-  const [inviteTokenInput, setInviteTokenInput] = useState('');
-  const [inviteMsg, setInviteMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [inviteTokenInput, setInviteTokenInput] = useState(() => {
+    try {
+      const code = new URLSearchParams(window.location.search).get('invite');
+      return code ? normalizeInvitationCode(code) : '';
+    } catch {
+      return '';
+    }
+  });
+  const [wantsJoinAfterAuth, setWantsJoinAfterAuth] = useState(() => {
+    try {
+      return Boolean(new URLSearchParams(window.location.search).get('invite'));
+    } catch {
+      return false;
+    }
+  });
+  const [inviteApplicantName, setInviteApplicantName] = useState('');
+  const [inviteApplicantPhone, setInviteApplicantPhone] = useState('');
+  const [isSendingJoinRequest, setIsSendingJoinRequest] = useState(false);
+  const [waitingInviteInfo, setWaitingInviteInfo] = useState<{
+    code: string;
+    storeId?: string;
+    storeName?: string;
+    role?: UserRole;
+    status: InvitationCodeLookup['status'];
+  } | null>(null);
+  const [inviteMsg, setInviteMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+
+  const effectiveAuthUid = firebaseUser?.uid || (isLoggedIn && currentUser.id !== 'guest' ? currentUser.id : null);
+  const hasAuthenticatedAccount = Boolean(effectiveAuthUid);
 
   if (!isOpen) return null;
 
@@ -216,10 +247,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       // l'utilisateur atterrit toujours sur l'espace boutique demandé.
       setIsSuperAdminViewOpen(false);
 
+      if (wantsJoinAfterAuth && inviteTokenInput.trim().length >= 4) {
+        setWantsJoinAfterAuth(false);
+        setLoginSuccess('');
+        setActiveTab('join');
+        setInviteMsg({
+          type: 'info',
+          text: 'Connecté ! Vérifiez vos informations puis envoyez votre demande pour ce code.',
+        });
+        return;
+      }
+
       setTimeout(() => {
         onClose();
         setLoginSuccess('');
       }, 700);
+    } else if (res.needsBoutique && wantsJoinAfterAuth && inviteTokenInput.trim().length >= 4) {
+      setWantsJoinAfterAuth(false);
+      setLoginError('');
+      setNeedsBoutiquePrompt(null);
+      setActiveTab('join');
+      setInviteMsg({
+        type: 'info',
+        text: "Compte vérifié ! Envoyez maintenant votre demande d'accès avec votre code WhatsApp.",
+      });
     } else {
       setLoginError(res.message);
       if (res.needsBoutique) {
@@ -317,10 +368,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         // Ne jamais ouvrir automatiquement la console Super Admin après connexion Google
         setIsSuperAdminViewOpen(false);
 
+        if (wantsJoinAfterAuth && inviteTokenInput.trim().length >= 4) {
+          setWantsJoinAfterAuth(false);
+          setLoginSuccess('');
+          setActiveTab('join');
+          setInviteMsg({
+            type: 'info',
+            text: 'Connecté avec Google ! Envoyez maintenant votre demande pour ce code.',
+          });
+          return;
+        }
+
         setTimeout(() => {
           onClose();
           setLoginSuccess('');
         }, 700);
+      } else if (res.needsBoutique && wantsJoinAfterAuth && inviteTokenInput.trim().length >= 4) {
+        setWantsJoinAfterAuth(false);
+        setLoginError('');
+        setNeedsBoutiquePrompt(null);
+        setActiveTab('join');
+        setInviteMsg({
+          type: 'info',
+          text: "Compte Google vérifié ! Envoyez maintenant votre demande d'accès avec votre code WhatsApp.",
+        });
       } else {
         if (res.isUnauthorizedDomain) {
           setDomainNotice({
@@ -400,18 +471,101 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  // Handle Join Invitation
-  const handleJoinSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  // Pre-fill applicant name/phone when signed in
+  useEffect(() => {
+    if (hasAuthenticatedAccount) {
+      const fallbackName = firebaseUser?.displayName || (currentUser.id !== 'guest' ? currentUser.name : '');
+      const fallbackPhone =
+        firebaseUser?.phoneNumber ||
+        (currentUser.id !== 'guest' && currentUser.phone && currentUser.phone !== '+221 77 000 00 00'
+          ? currentUser.phone
+          : '');
+      if (!inviteApplicantName && fallbackName) setInviteApplicantName(fallbackName);
+      if (!inviteApplicantPhone && fallbackPhone) setInviteApplicantPhone(fallbackPhone);
+    }
+  }, [hasAuthenticatedAccount, firebaseUser?.displayName, firebaseUser?.phoneNumber, currentUser?.id, currentUser?.name, currentUser?.phone, inviteApplicantName, inviteApplicantPhone]);
+
+  // Real-time listener: when owner approves or rejects the waiting code, update immediately!
+  useEffect(() => {
+    if (!waitingInviteInfo?.code || waitingInviteInfo.status !== 'awaiting_approval' || !effectiveAuthUid) {
+      return;
+    }
+    const unsub = subscribeToInvitationCode(waitingInviteInfo.code, async (lookup) => {
+      if (!lookup) {
+        setWaitingInviteInfo(null);
+        setInviteMsg({ type: 'error', text: "Cette invitation a été annulée par le propriétaire." });
+        return;
+      }
+      if (lookup.status === 'accepted' && lookup.requestedByUserId === effectiveAuthUid) {
+        setWaitingInviteInfo((prev) => (prev ? { ...prev, status: 'accepted' } : null));
+        setInviteMsg({
+          type: 'success',
+          text: `Accès validé ! Ouverture de ${lookup.storeName}...`,
+        });
+        const ok = await finalizeApprovedBoutiqueAccess(lookup.storeId);
+        if (ok) {
+          try {
+            const url = new URL(window.location.href);
+            url.searchParams.delete('invite');
+            window.history.replaceState({}, '', url.toString());
+          } catch {}
+          setTimeout(() => onClose(), 900);
+        }
+      } else if (lookup.status === 'rejected') {
+        setWaitingInviteInfo((prev) => (prev ? { ...prev, status: 'rejected' } : null));
+        setInviteMsg({
+          type: 'error',
+          text: "Votre demande d'accès a été refusée par le propriétaire.",
+        });
+      }
+    });
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waitingInviteInfo?.code, waitingInviteInfo?.status, effectiveAuthUid]);
+
+  // Handle Join Invitation Request
+  const handleJoinSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     setInviteMsg(null);
-    const res = await acceptInvitation(inviteTokenInput);
-    if (res.success) {
-      setInviteMsg({ type: 'success', text: res.message });
-      setTimeout(() => {
-        onClose();
-      }, 1200);
-    } else {
-      setInviteMsg({ type: 'error', text: res.message });
+    setIsSendingJoinRequest(true);
+    try {
+      const res = await requestJoinWithInvitation(inviteTokenInput, {
+        name: inviteApplicantName,
+        phone: inviteApplicantPhone,
+      });
+      if (res.success && res.status === 'accepted') {
+        setWaitingInviteInfo(
+          res.invitationCode
+            ? {
+                code: res.invitationCode,
+                storeId: res.storeId,
+                storeName: res.storeName,
+                role: res.role,
+                status: 'accepted',
+              }
+            : null
+        );
+        setInviteMsg({ type: 'success', text: res.message });
+        try {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('invite');
+          window.history.replaceState({}, '', url.toString());
+        } catch {}
+        setTimeout(() => onClose(), 1000);
+      } else if (res.success && res.status === 'awaiting_approval') {
+        setWaitingInviteInfo({
+          code: res.invitationCode || normalizeInvitationCode(inviteTokenInput),
+          storeId: res.storeId,
+          storeName: res.storeName,
+          role: res.role,
+          status: 'awaiting_approval',
+        });
+        setInviteMsg({ type: 'info', text: res.message });
+      } else {
+        setInviteMsg({ type: 'error', text: res.message });
+      }
+    } finally {
+      setIsSendingJoinRequest(false);
     }
   };
 
@@ -691,20 +845,36 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       </p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRegEmail(needsBoutiquePrompt.email);
-                      if (needsBoutiquePrompt.name) setRegName(needsBoutiquePrompt.name);
-                      setActiveTab('register');
-                      setLoginError('');
-                      setNeedsBoutiquePrompt(null);
-                    }}
-                    className="w-full py-2.5 px-3 bg-amber-500 hover:bg-amber-600 text-white rounded-lg font-bold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-xs"
-                  >
-                    <span>Créer ma boutique avec cet e-mail (14j gratuits)</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex flex-col gap-2">
+                    {inviteTokenInput.trim().length >= 4 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoginError('');
+                          setNeedsBoutiquePrompt(null);
+                          setActiveTab('join');
+                        }}
+                        className="w-full py-2.5 px-3 bg-neutral-950 hover:bg-neutral-800 text-white rounded-lg font-bold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                      >
+                        <span>Rejoindre avec le code {inviteTokenInput}</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRegEmail(needsBoutiquePrompt.email);
+                        if (needsBoutiquePrompt.name) setRegName(needsBoutiquePrompt.name);
+                        setActiveTab('register');
+                        setLoginError('');
+                        setNeedsBoutiquePrompt(null);
+                      }}
+                      className="w-full py-2.5 px-3 bg-amber-500 hover:bg-amber-600 text-white rounded-lg font-bold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-xs"
+                    >
+                      <span>Créer ma boutique avec cet e-mail (14j gratuits)</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -1137,50 +1307,164 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
           )}
 
-          {/* TAB 5: JOIN VIA INVITATION TOKEN */}
+          {/* TAB 5: JOIN VIA WHATSAPP INVITATION CODE */}
           {activeTab === 'join' && (
-            <form onSubmit={handleJoinSubmit} className="space-y-4 max-w-md mx-auto">
-              <div className="text-center mb-4">
-                <h3 className="text-lg font-black text-neutral-900">Rejoindre une boutique existante</h3>
+            <div className="space-y-4 max-w-md mx-auto">
+              <div className="text-center mb-2">
+                <h3 className="text-lg font-black text-neutral-900">Rejoindre une boutique</h3>
                 <p className="text-xs text-neutral-500 mt-1">
-                  Entrez le code d'invitation fourni par le propriétaire de la boutique.
+                  Saisissez le code unique reçu sur WhatsApp. Votre accès sera activé dès validation par le propriétaire.
                 </p>
               </div>
 
               {inviteMsg && (
                 <div
-                  className={`p-3 text-xs rounded-xl flex items-center gap-2 border ${
+                  className={`p-3 text-xs rounded-xl flex items-start gap-2 border ${
                     inviteMsg.type === 'success'
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : inviteMsg.type === 'info'
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
                       : 'bg-rose-50 border-rose-200 text-rose-800'
                   }`}
                 >
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-                  {inviteMsg.text}
+                  {inviteMsg.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  ) : inviteMsg.type === 'info' ? (
+                    <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  )}
+                  <span>{inviteMsg.text}</span>
                 </div>
               )}
 
-              <div>
-                <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                  Code / Token d'invitation
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Ex: inv-tok-9872134a"
-                  value={inviteTokenInput}
-                  onChange={(e) => setInviteTokenInput(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none font-mono"
-                />
-              </div>
+              {!hasAuthenticatedAccount ? (
+                <div className="p-4 rounded-2xl bg-neutral-50 border border-neutral-200 space-y-3">
+                  {inviteTokenInput && (
+                    <div className="text-center p-2.5 bg-white rounded-xl border border-neutral-200">
+                      <span className="text-[10px] uppercase font-bold text-neutral-400 block">
+                        Code détecté
+                      </span>
+                      <span className="font-mono text-lg font-black tracking-widest text-neutral-900">
+                        {inviteTokenInput}
+                      </span>
+                    </div>
+                  )}
+                  <p className="text-xs text-neutral-700 text-center">
+                    Connectez-vous (E-mail ou Google) pour envoyer votre demande avec ce code.
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWantsJoinAfterAuth(true);
+                        setActiveTab('login');
+                      }}
+                      className="py-2.5 px-3 bg-neutral-950 text-white rounded-xl text-xs font-bold hover:bg-neutral-800 cursor-pointer"
+                    >
+                      Se connecter / Google
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('register')}
+                      className="py-2.5 px-3 border border-neutral-300 bg-white text-neutral-900 rounded-xl text-xs font-bold hover:bg-neutral-100 cursor-pointer"
+                    >
+                      Créer une boutique
+                    </button>
+                  </div>
+                </div>
+              ) : waitingInviteInfo?.status === 'awaiting_approval' ? (
+                <div className="p-5 rounded-2xl bg-amber-50 border border-amber-200 text-center space-y-3">
+                  <div className="w-11 h-11 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
+                    <Clock className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-bold text-amber-950">
+                      En attente de validation
+                    </h4>
+                    <p className="text-xs text-amber-900 mt-1">
+                      Votre demande pour rejoindre <strong>{waitingInviteInfo.storeName || 'la boutique'}</strong>
+                      {waitingInviteInfo.role ? ` (${ROLE_LABELS[waitingInviteInfo.role]?.label || waitingInviteInfo.role})` : ''} avec le code{' '}
+                      <span className="font-mono font-bold">{waitingInviteInfo.code}</span> a bien été envoyée.
+                    </p>
+                    <p className="text-[11px] text-amber-800 mt-1">
+                      Dès que le propriétaire clique sur « Valider l'accès », cette fenêtre s'ouvrira automatiquement.
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={isSendingJoinRequest}
+                      onClick={() => handleJoinSubmit()}
+                      className="px-4 py-2 rounded-xl bg-neutral-950 text-white text-xs font-semibold hover:bg-neutral-800 cursor-pointer disabled:opacity-50"
+                    >
+                      {isSendingJoinRequest ? 'Vérification...' : 'Vérifier le statut'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWaitingInviteInfo(null);
+                        setInviteMsg(null);
+                      }}
+                      className="px-3 py-2 rounded-xl border border-amber-300 bg-white text-amber-900 text-xs font-semibold hover:bg-amber-100 cursor-pointer"
+                    >
+                      Autre code
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <form onSubmit={handleJoinSubmit} className="space-y-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                      Code d'invitation WhatsApp *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="Ex: MF-7K4P9X"
+                      value={inviteTokenInput}
+                      onChange={(e) => setInviteTokenInput(e.target.value.toUpperCase())}
+                      className="w-full px-3.5 py-2.5 text-sm font-mono font-bold tracking-widest uppercase text-center border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
+                    />
+                  </div>
 
-              <button
-                type="submit"
-                className="w-full py-2.5 bg-neutral-950 text-white text-xs font-bold rounded-xl hover:bg-neutral-800 transition-colors"
-              >
-                Valider l'invitation & Rejoindre l'équipe
-              </button>
-            </form>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                        Votre nom
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Ex: Awa Ndiaye"
+                        value={inviteApplicantName}
+                        onChange={(e) => setInviteApplicantName(e.target.value)}
+                        className="w-full px-3 py-2 text-xs border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                        Votre numéro WhatsApp
+                      </label>
+                      <input
+                        type="tel"
+                        placeholder="+221 77 123 45 67"
+                        value={inviteApplicantPhone}
+                        onChange={(e) => setInviteApplicantPhone(e.target.value)}
+                        className="w-full px-3 py-2 text-xs font-mono border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isSendingJoinRequest}
+                    className="w-full py-2.5 bg-neutral-950 text-white text-xs font-bold rounded-xl hover:bg-neutral-800 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {isSendingJoinRequest ? 'Envoi en cours...' : "Envoyer ma demande d'accès"}
+                  </button>
+                </form>
+              )}
+            </div>
           )}
         </div>
       </div>

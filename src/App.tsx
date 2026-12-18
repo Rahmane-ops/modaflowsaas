@@ -42,6 +42,7 @@ const AppContent: React.FC = () => {
     isLoggedIn,
     authModalOpen,
     setAuthModalOpen,
+    setAuthModalInitialTab,
     openAuthModalWithPlan,
     isFirebaseLoading,
     firebaseUser,
@@ -104,6 +105,8 @@ const AppContent: React.FC = () => {
     };
   }, [isLoggedIn, isInstalled, hasDismissedRecently]);
 
+  const handledInviteUrlRef = React.useRef(false);
+
   // Redirection automatique vers la Landing Page de présentation SaaS :
   // Si l'utilisateur n'est pas authentifié et n'a pas encore visité/choisi d'accéder à la boutique,
   // il est redirigé vers la LandingPage de présentation au lieu du tableau de bord boutique.
@@ -117,8 +120,20 @@ const AppContent: React.FC = () => {
       if (!isAuthenticated && (!hasVisited || showLanding === 'true' || showLanding === null)) {
         setIsLandingPage(true);
       }
+
+      // If URL contains ?invite=CODE, open AuthModal directly on the join tab once
+      if (!handledInviteUrlRef.current) {
+        try {
+          const inviteParam = new URLSearchParams(window.location.search).get('invite');
+          if (inviteParam && inviteParam.trim().length >= 4) {
+            handledInviteUrlRef.current = true;
+            setAuthModalInitialTab('join');
+            setAuthModalOpen(true);
+          }
+        } catch {}
+      }
     }
-  }, [isFirebaseLoading, firebaseUser, isLoggedIn, setIsLandingPage]);
+  }, [isFirebaseLoading, firebaseUser, isLoggedIn, setIsLandingPage, setAuthModalInitialTab, setAuthModalOpen]);
 
   // Niveau 1 Sécurité : Redirection automatique si l'utilisateur accède à un onglet interdit
   React.useEffect(() => {

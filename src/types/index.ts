@@ -132,19 +132,50 @@ export interface StoreMember {
   invitationId?: string;
 }
 
+export type StoreInvitationStatus =
+  | 'pending'
+  | 'awaiting_approval'
+  | 'accepted'
+  | 'rejected'
+  | 'expired';
+
 export interface StoreInvitation {
   id: string;
   storeId: string;
   storeName: string;
-  email: string;
+  email?: string;
+  phone?: string;
   name: string;
   role: UserRole;
   permissions: PermissionKey[];
   token: string;
   expiresAt: string;
-  status: 'pending' | 'accepted' | 'expired';
+  status: StoreInvitationStatus;
   invitedBy: string;
   createdAt: string;
+  requestedByUserId?: string;
+  requestedByName?: string;
+  requestedByEmail?: string;
+  requestedByPhone?: string;
+  requestedAt?: string;
+  approvedAt?: string;
+  approvedBy?: string;
+  rejectedAt?: string;
+  rejectedBy?: string;
+}
+
+export interface InvitationCodeLookup {
+  code: string;
+  invitationId: string;
+  storeId: string;
+  storeName: string;
+  role: UserRole;
+  status: StoreInvitationStatus;
+  expiresAt: string;
+  requestedByUserId?: string;
+  requestedAt?: string;
+  approvedAt?: string;
+  rejectedAt?: string;
 }
 
 export type DefaultClothingCategory =
