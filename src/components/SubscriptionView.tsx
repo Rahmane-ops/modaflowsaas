@@ -6,7 +6,6 @@ import {
   Sparkles, 
   Crown, 
   Building2, 
-  Globe, 
   ShieldCheck, 
   ArrowRight, 
   HelpCircle, 
@@ -248,102 +247,6 @@ export const SubscriptionView: React.FC = () => {
               </div>
             );
           })}
-        </div>
-      </div>
-
-      {/* PUBLISHING & MONETIZATION GUIDE (How to publish & sell to boutiques) */}
-      <div className="bg-white rounded-3xl border border-neutral-200 p-6 sm:p-8 shadow-xs space-y-6">
-        <div className="flex items-center gap-3 pb-4 border-b border-neutral-100">
-          <div className="w-10 h-10 rounded-2xl bg-neutral-900 text-white flex items-center justify-center">
-            <Globe className="w-5 h-5" />
-          </div>
-          <div>
-            <h3 className="text-base sm:text-lg font-bold text-neutral-900">
-              Guide : Comment Publier et Commercialiser ce SaaS auprès des Boutiques
-            </h3>
-            <p className="text-xs text-neutral-500">
-              Étapes concrètes pour lancer votre service en ligne et encaisser les abonnements mensuels.
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
-          {/* Step 1: Production URL */}
-          <div className="p-4 rounded-2xl bg-neutral-50/70 border border-neutral-200 space-y-2">
-            <div className="flex items-center gap-2">
-              <span className="w-6 h-6 rounded-lg bg-neutral-900 text-white flex items-center justify-center font-bold text-xs">
-                1
-              </span>
-              <h4 className="font-bold text-neutral-900 text-sm">
-                Lien de Production Public Actif
-              </h4>
-            </div>
-            <p className="text-neutral-600 leading-relaxed">
-              Votre application est déjà compilée et hébergée sur Google Cloud Run avec une URL publique permanente :
-            </p>
-            <div className="p-2.5 rounded-xl bg-white border border-neutral-200 font-mono text-[11px] text-neutral-800 break-all select-all flex items-center justify-between">
-              <span>https://ais-pre-6wkzghgfgrdswcdwmnkrwz-307132903369.europe-west3.run.app</span>
-            </div>
-            <p className="text-[11px] text-neutral-500">
-              Vous pouvez partager ce lien immédiatement sur WhatsApp, Instagram ou aux gérants de boutiques pour leur faire tester le logiciel.
-            </p>
-          </div>
-
-          {/* Step 2: Custom Domain */}
-          <div className="p-4 rounded-2xl bg-neutral-50/70 border border-neutral-200 space-y-2">
-            <div className="flex items-center gap-2">
-              <span className="w-6 h-6 rounded-lg bg-neutral-900 text-white flex items-center justify-center font-bold text-xs">
-                2
-              </span>
-              <h4 className="font-bold text-neutral-900 text-sm">
-                Nom de Domaine Personnalisé
-              </h4>
-            </div>
-            <p className="text-neutral-600 leading-relaxed">
-              Pour faire très professionnel auprès des commerçants, achetez un nom de domaine (ex: <code className="bg-white px-1 rounded border">www.modaflow-saas.com</code> ou <code className="bg-white px-1 rounded border">www.vetix.sn</code> chez Gandi, Namecheap ou OVH).
-            </p>
-            <p className="text-[11px] text-neutral-500">
-              Il suffit d'ajouter un enregistrement <strong>CNAME</strong> pointant vers votre service Cloud Run pour que les boutiques se connectent sous votre marque.
-            </p>
-          </div>
-
-          {/* Step 3: Payment gateway for subscriptions */}
-          <div className="p-4 rounded-2xl bg-neutral-50/70 border border-neutral-200 space-y-2">
-            <div className="flex items-center gap-2">
-              <span className="w-6 h-6 rounded-lg bg-neutral-900 text-white flex items-center justify-center font-bold text-xs">
-                3
-              </span>
-              <h4 className="font-bold text-neutral-900 text-sm">
-                Encaissement Automatique des Abonnements
-              </h4>
-            </div>
-            <p className="text-neutral-600 leading-relaxed">
-              Pour prélever automatiquement les <strong>5 900 F / 10 900 F / 29 900 F par mois</strong> :
-            </p>
-            <ul className="space-y-1 text-neutral-600 list-disc list-inside">
-              <li><strong>Wave Business (Merchant API)</strong> : Prélèvement direct par QR Code ou push mobile.</li>
-              <li><strong>Orange Money Web Payment</strong> : Paiement sécurisé avec OTP.</li>
-              <li><strong>Passerelle agrégée (PayTech ou PayDunya)</strong> : Un seul contrat pour accepter Wave, Orange Money, Free Money et Cartes Visa/Mastercard.</li>
-            </ul>
-          </div>
-
-          {/* Step 4: Acquisition & Sales strategy */}
-          <div className="p-4 rounded-2xl bg-neutral-50/70 border border-neutral-200 space-y-2">
-            <div className="flex items-center gap-2">
-              <span className="w-6 h-6 rounded-lg bg-neutral-900 text-white flex items-center justify-center font-bold text-xs">
-                4
-              </span>
-              <h4 className="font-bold text-neutral-900 text-sm">
-                Stratégie Commerciale Terrain
-              </h4>
-            </div>
-            <p className="text-neutral-600 leading-relaxed">
-              Approchez les gérantes de boutiques de prêt-à-porter (Dakar Plateau, Maristes, Almadies, Abidjan Cocody...) :
-            </p>
-            <p className="text-[11px] text-neutral-600">
-              Proposez-leur <strong>14 jours d’essai 100% gratuit</strong> sans carte requise. Dès qu'elles voient les stocks se décompter en direct, leurs livreurs utiliser le cockpit WhatsApp et les factures Wave générées en 1 seconde, elles souscrivent naturellement au forfait mensuel !
-            </p>
-          </div>
         </div>
       </div>
 

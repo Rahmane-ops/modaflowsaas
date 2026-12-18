@@ -2285,12 +2285,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateClothingItem = async (id: string, updates: Partial<ClothingItem>) => {
-    if (!hasPermission('products.update') && !hasPermission('inventory.adjust') && !hasPermission('inventory.receive')) {
-      const errMsg = `PERMISSION_DENIED : Le rôle ${currentUser.role} n'a pas l'autorisation de modifier ce vêtement.`;
-      console.warn('[RBAC Security]', errMsg);
-      throw new Error(errMsg);
-    }
-
     const previousItem = clothes.find((c) => c.id === id);
     const targetBoutiqueId =
       previousItem?.boutiqueId ||
@@ -2298,28 +2292,93 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       currentUser.boutiqueId ||
       (boutiques.length > 0 ? boutiques[0].id : '');
 
-    setClothes((prev) => {
-      const updated = prev.map((item) => (item.id === id ? { ...item, ...updates } : item));
-      if (targetBoutiqueId) {
-        try {
-          localStorage.setItem(`modaflow_custom_clothes_${targetBoutiqueId}`, JSON.stringify(updated));
-        } catch {}
-      }
-      return updated;
-    });
+    const { effectiveRole, isOwnerOrAdmin } = resolveEffectiveBoutiqueAccess(targetBoutiqueId);
+    const stockOnlyKeys = new Set(['stock', 'sizeStock', 'sizes']);
+    const touchesNonStockField = Object.keys(updates).some((k) => !stockOnlyKeys.has(k));
+    const canFullEdit =
+      isOwnerOrAdmin ||
+      hasPermission('products.update') ||
+      ['owner', 'admin', 'manager', 'stock_manager'].includes(effectiveRole);
+    const canStockEdit =
+      canFullEdit || hasPermission('inventory.adjust') || hasPermission('inventory.receive');
 
-    try {
-      await updateClothingItemInFirestore(id, updates);
-      console.log('⚡ [Stock/Clothes] Modification article enregistrée dans Cloud Firestore:', id);
-    } catch (updateErr) {
-      console.error('⚡ [Stock/Clothes] Erreur mise à jour Firestore:', updateErr);
+    if (touchesNonStockField && !canFullEdit) {
+      const errMsg = `PERMISSION_DENIED : Le rôle ${effectiveRole} n'a pas l'autorisation de modifier la fiche complète de ce vêtement.`;
+      console.warn('[RBAC Security]', errMsg);
+      throw new Error(errMsg);
+    }
+    if (!touchesNonStockField && !canStockEdit) {
+      const errMsg = `PERMISSION_DENIED : Le rôle ${effectiveRole} n'a pas l'autorisation de modifier ce vêtement.`;
+      console.warn('[RBAC Security]', errMsg);
+      throw new Error(errMsg);
     }
 
-    if (previousItem && typeof updates.stock === 'number' && targetBoutiqueId) {
+    const previousClothes = clothes;
+    const applyUpdate = (item: ClothingItem): ClothingItem => {
+      if (item.id !== id) return item;
+      const next: ClothingItem = { ...item, ...updates };
+      if ('sizeStock' in updates && updates.sizeStock === undefined) {
+        delete next.sizeStock;
+      }
+      if ('costPrice' in updates && updates.costPrice === undefined) {
+        delete next.costPrice;
+      }
+      return next;
+    };
+
+    const nextClothesList = previousClothes.map(applyUpdate);
+    setClothes(nextClothesList);
+    if (targetBoutiqueId) {
+      try {
+        localStorage.setItem(
+          `modaflow_custom_clothes_${targetBoutiqueId}`,
+          JSON.stringify(nextClothesList)
+        );
+      } catch {}
+    }
+
+    if (firebaseUser) {
+      try {
+        await updateClothingItemInFirestore(id, updates);
+        console.log('⚡ [Stock/Clothes] Modification article enregistrée dans Cloud Firestore:', id);
+      } catch (updateErr) {
+        console.error('⚡ [Stock/Clothes] Erreur mise à jour Firestore, rollback local:', updateErr);
+        setClothes(previousClothes);
+        if (targetBoutiqueId) {
+          try {
+            localStorage.setItem(
+              `modaflow_custom_clothes_${targetBoutiqueId}`,
+              JSON.stringify(previousClothes)
+            );
+          } catch {}
+        }
+        throw updateErr;
+      }
+    }
+
+    if (previousItem && targetBoutiqueId) {
       const prevStock = Math.max(0, Number(previousItem.stock) || 0);
-      const nextStock = Math.max(0, Number(updates.stock) || 0);
+      const nextStock =
+        typeof updates.stock === 'number' ? Math.max(0, Number(updates.stock) || 0) : prevStock;
       const qtyDelta = nextStock - prevStock;
-      if (qtyDelta !== 0) {
+
+      // Calcul des écarts par taille si sizeStock a évolué
+      let sizeDeltas: Record<string, number> | undefined;
+      if ('sizeStock' in updates || previousItem.sizeStock) {
+        const prevMap = previousItem.sizeStock || {};
+        const nextMap = 'sizeStock' in updates ? updates.sizeStock || {} : prevMap;
+        const allSizes = Array.from(new Set([...Object.keys(prevMap), ...Object.keys(nextMap)]));
+        const computed: Record<string, number> = {};
+        allSizes.forEach((sz) => {
+          const d = (Number(nextMap[sz]) || 0) - (Number(prevMap[sz]) || 0);
+          if (d !== 0) computed[sz] = d;
+        });
+        if (Object.keys(computed).length > 0) {
+          sizeDeltas = computed;
+        }
+      }
+
+      if (typeof updates.stock === 'number' && (qtyDelta !== 0 || sizeDeltas)) {
         const mov: StockMovement = {
           id: `mov-adj-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
           boutiqueId: targetBoutiqueId,
@@ -2328,9 +2387,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           sku: updates.sku || previousItem.sku,
           type: 'manual_adjustment',
           quantityDelta: qtyDelta,
+          ...(sizeDeltas ? { sizeDeltas } : {}),
           previousStock: prevStock,
           newStock: nextStock,
-          reason: 'Modification fiche stock / répartition par taille',
+          reason: touchesNonStockField
+            ? 'Modification fiche article'
+            : 'Modification fiche stock / répartition par taille',
           actorName: currentUser.name,
           timestamp: formatLocalDateTime(new Date()).dateTime,
         };
@@ -2338,6 +2400,70 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (firebaseUser) {
           saveStockMovementToFirestore(mov).catch((e) =>
             console.warn('⚡ [StockMovement] Erreur journalisation modification stock:', e)
+          );
+        }
+      }
+
+      // Journal d'audit détaillé pour toute modification de fiche
+      const changes: string[] = [];
+      if (updates.name !== undefined && updates.name !== previousItem.name) {
+        changes.push(`nom (« ${previousItem.name} » → « ${updates.name} »)`);
+      }
+      if (updates.category !== undefined && updates.category !== previousItem.category) {
+        changes.push(`catégorie (${previousItem.category} → ${updates.category})`);
+      }
+      if (updates.price !== undefined && updates.price !== previousItem.price) {
+        changes.push(
+          `prix (${previousItem.price.toLocaleString('fr-FR')} → ${updates.price.toLocaleString('fr-FR')} F)`
+        );
+      }
+      if ('costPrice' in updates && updates.costPrice !== previousItem.costPrice) {
+        changes.push(
+          updates.costPrice === undefined
+            ? "prix d'achat retiré"
+            : `prix d'achat (${updates.costPrice.toLocaleString('fr-FR')} F)`
+        );
+      }
+      if (updates.minStockAlert !== undefined && updates.minStockAlert !== previousItem.minStockAlert) {
+        changes.push(`seuil alerte (${previousItem.minStockAlert} → ${updates.minStockAlert})`);
+      }
+      if (qtyDelta !== 0) {
+        changes.push(`stock (${prevStock} → ${nextStock})`);
+      } else if (sizeDeltas) {
+        changes.push('répartition des tailles');
+      } else if (
+        updates.sizes !== undefined &&
+        JSON.stringify(updates.sizes) !== JSON.stringify(previousItem.sizes)
+      ) {
+        changes.push('tailles');
+      }
+      if (
+        updates.colors !== undefined &&
+        JSON.stringify(updates.colors) !== JSON.stringify(previousItem.colors)
+      ) {
+        changes.push('coloris');
+      }
+      if (updates.description !== undefined && updates.description !== previousItem.description) {
+        changes.push('description');
+      }
+      if (updates.imageUrl !== undefined && updates.imageUrl !== previousItem.imageUrl) {
+        changes.push('photo');
+      }
+
+      if (changes.length > 0) {
+        const log: AuditLog = {
+          id: `log-prod-upd-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          timestamp: formatLocalDateTime(new Date()).dateTime,
+          actorName: currentUser.name,
+          role: effectiveRole,
+          action: 'Article modifié',
+          details: `${updates.name || previousItem.name} (${previousItem.sku}) : ${changes.join(', ')}`,
+          boutiqueId: targetBoutiqueId,
+        };
+        setAuditLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)]);
+        if (firebaseUser) {
+          saveAuditLogToFirestore(log).catch((e) =>
+            console.warn('⚡ [AuditLog] Erreur journalisation modification article:', e)
           );
         }
       }
@@ -3123,7 +3249,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         m.storeId === targetBoutiqueId &&
         (m.userId === currentUser.id || (m.email && m.email.trim().toLowerCase() === cleanEmail))
     );
-    const effectiveRole = memberRecord ? memberRecord.role : currentUser.role;
     const targetBoutique =
       boutiques.find((b) => b.id === targetBoutiqueId) || currentBoutique;
     const isOwnerOfBoutique = Boolean(
@@ -3133,6 +3258,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             cleanEmail &&
             targetBoutique.ownerEmail.trim().toLowerCase() === cleanEmail))
     );
+    if (!isSuperAdmin && !isOwnerOfBoutique && memberRecord && memberRecord.status !== 'active') {
+      return {
+        effectiveRole: memberRecord.role,
+        isOwnerOfBoutique: false,
+        isOwnerOrAdmin: false,
+      };
+    }
+    const effectiveRole: UserRole = isSuperAdmin
+      ? 'superadmin'
+      : isOwnerOfBoutique
+      ? 'owner'
+      : memberRecord
+      ? memberRecord.role
+      : currentUser.role;
     const isOwnerOrAdmin = Boolean(
       isSuperAdmin ||
         isOwnerOfBoutique ||
@@ -5190,6 +5329,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!inv) {
       return { success: false, message: "Code d'invitation invalide ou déjà utilisé." };
     }
+    if (['owner', 'superadmin', 'platform_admin'].includes(inv.role)) {
+      return { success: false, message: "Ce rôle ne peut pas être attribué par invitation." };
+    }
 
     if (auth.currentUser && currentUser.id !== 'guest') {
       const uid = auth.currentUser.uid;
@@ -5210,8 +5352,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
 
       const acceptedInv: StoreInvitation = { ...inv, status: 'accepted' };
-      await saveInvitationToFirestore(acceptedInv);
+      // Ordre critique : créer d'abord le membre tant que l'invitation est 'pending' (vérifié par firestore.rules)
       await saveStoreMemberToFirestore(newMember);
+      await saveInvitationToFirestore(acceptedInv);
+
+      setStoreMembers((prev) => [newMember, ...prev.filter((m) => m.id !== newMember.id)]);
+      setInvitations((prev) => prev.map((i) => (i.id === acceptedInv.id ? acceptedInv : i)));
 
       const updatedUser: UserAccount = {
         ...currentUser,

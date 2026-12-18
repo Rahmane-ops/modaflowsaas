@@ -2,8 +2,11 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useStore } from '../context/StoreContext';
 import {
   DEFAULT_PRODUCT_IMAGE,
+  hasCostPrice,
   isDefaultProductImage,
+  resolveProductImage,
 } from '../utils/categoryUtils';
+import { ClothingItem } from '../types';
 import {
   X,
   Plus,
@@ -21,11 +24,14 @@ import {
   Image as ImageIcon,
   FolderPlus,
   ChevronUp,
+  Copy,
+  Save,
 } from 'lucide-react';
 
 interface NewProductModalProps {
   isOpen: boolean;
   onClose: () => void;
+  productToEdit?: ClothingItem | null;
 }
 
 type ImageMode = 'upload' | 'camera' | 'url' | 'presets';
@@ -52,16 +58,38 @@ const PRESET_IMAGES = [
 export const NewProductModal: React.FC<NewProductModalProps> = ({
   isOpen,
   onClose,
+  productToEdit = null,
 }) => {
   const {
     addClothingItem,
+    updateClothingItem,
     availableCategories,
     addCustomCategory,
+    currentUser,
+    currentBoutique,
+    storeMembers,
     hasPermission,
   } = useStore();
 
+  const isEditMode = Boolean(productToEdit);
+  const memberRecord = storeMembers.find(
+    (m) =>
+      m.storeId === currentBoutique.id &&
+      (m.userId === currentUser.id ||
+        (m.email &&
+          currentUser.email &&
+          m.email.trim().toLowerCase() === currentUser.email.trim().toLowerCase()))
+  );
+  const effectiveRole = memberRecord ? memberRecord.role : currentUser.role;
   const canCreate = hasPermission('products.create');
-  const canCreateCategory = hasPermission('categories.create') || hasPermission('products.create');
+  const canEdit =
+    hasPermission('products.update') ||
+    ['owner', 'admin', 'manager', 'stock_manager'].includes(effectiveRole);
+  const canSubmit = isEditMode ? canEdit : canCreate;
+  const canViewFinancials = hasPermission('reports.financial');
+  const canCreateCategory =
+    hasPermission('categories.create') || hasPermission('products.create') || canEdit;
+  const [skuCopied, setSkuCopied] = useState(false);
 
   // Core fields
   const [name, setName] = useState('');
@@ -119,12 +147,13 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const isCameraDesiredRef = useRef<boolean>(false);
 
-  // Keep selected category valid when boutique changes
+  // Keep selected category valid when boutique changes (skip while editing an existing category not yet in list)
   useEffect(() => {
+    if (isEditMode) return;
     if (availableCategories.length > 0 && !availableCategories.some((c) => c.slug === category)) {
       setCategory(availableCategories[0].slug);
     }
-  }, [availableCategories, category]);
+  }, [availableCategories, category, isEditMode]);
 
   useEffect(() => {
     if (isAddingCategory) {
@@ -565,13 +594,106 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     handleResetImage();
   };
 
+  // Pre-fill all fields when opening in Edit Mode, or reset cleanly for Create Mode
+  useEffect(() => {
+    if (!isOpen) {
+      stopCameraStream();
+      setSkuCopied(false);
+      return;
+    }
+
+    if (productToEdit) {
+      setName(productToEdit.name || '');
+      setCategory(productToEdit.category || availableCategories[0]?.slug || 'robes');
+      setPriceInput(
+        typeof productToEdit.price === 'number' && Number.isFinite(productToEdit.price)
+          ? String(productToEdit.price)
+          : ''
+      );
+      setCostPriceInput(
+        hasCostPrice(productToEdit.costPrice) ? String(productToEdit.costPrice) : ''
+      );
+      setMinStockAlert(String(Math.max(0, Number(productToEdit.minStockAlert) || 0)));
+
+      const hasDefinedSizes = Array.isArray(productToEdit.sizes) && productToEdit.sizes.length > 0;
+      setSimpleStockInput(String(Math.max(0, Number(productToEdit.stock) || 0)));
+      if (hasDefinedSizes) {
+        setStockMode('sizes');
+        const rows: SizeStockItem[] = productToEdit.sizes.map((sz) => ({
+          size: sz,
+          stock: Math.max(
+            0,
+            Number(
+              productToEdit.sizeStock?.[sz] ??
+                Math.floor((Number(productToEdit.stock) || 0) / productToEdit.sizes.length)
+            ) || 0
+          ),
+        }));
+        setSizeStocks(rows);
+      } else {
+        setStockMode('simple');
+        setSizeStocks([]);
+      }
+
+      setCustomSizeInput('');
+      setBulkQtyInput('');
+      setColorsInput(
+        (productToEdit.colors || [])
+          .filter((c) => c && c.trim().toLowerCase() !== 'unique')
+          .join(', ')
+      );
+      setDescription(productToEdit.description || '');
+      setIsAddingCategory(false);
+      setNewCategoryName('');
+      setCategoryFeedback(null);
+      setFormError(null);
+      setShowPhotoTools(false);
+      setImageMode('upload');
+      setImageError(null);
+      setCameraError(null);
+      setHasCapturedPhoto(false);
+
+      const resolvedImg = resolveProductImage(productToEdit.imageUrl);
+      setSelectedImage(resolvedImg);
+      if (isDefaultProductImage(resolvedImg)) {
+        setCustomPhotoName(null);
+        setCustomPhotoSize(null);
+        setUrlInput('');
+      } else if (resolvedImg.startsWith('http')) {
+        setCustomPhotoName('Lien externe');
+        setCustomPhotoSize('Web URL');
+        setUrlInput(resolvedImg);
+      } else {
+        setCustomPhotoName('Photo actuelle');
+        setCustomPhotoSize(null);
+        setUrlInput('');
+      }
+      setSkuCopied(false);
+    } else {
+      resetForm();
+      if (availableCategories.length > 0) {
+        setCategory(availableCategories[0].slug);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, productToEdit?.id]);
+
+  const handleCopySku = () => {
+    if (!productToEdit?.sku) return;
+    navigator.clipboard?.writeText(productToEdit.sku).catch(() => {});
+    setSkuCopied(true);
+    setTimeout(() => setSkuCopied(false), 1800);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
-    if (!canCreate) {
+    if (!canSubmit) {
       setFormError(
-        "Accès refusé : votre rôle ne dispose pas de la permission d'ajouter un article."
+        isEditMode
+          ? "Accès refusé : votre rôle ne dispose pas de la permission de modifier cet article."
+          : "Accès refusé : votre rôle ne dispose pas de la permission d'ajouter un article."
       );
       return;
     }
@@ -637,19 +759,35 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
 
     setIsSubmitting(true);
     try {
-      await addClothingItem({
-        name: cleanName,
-        category: category || availableCategories[0]?.slug || 'robes',
-        price: parsedPrice,
-        ...(parsedCostPrice !== undefined ? { costPrice: parsedCostPrice } : {}),
-        stock: finalStock,
-        minStockAlert: parsedAlert,
-        sizes: activeSizes,
-        ...(sizeStockMap ? { sizeStock: sizeStockMap } : {}),
-        colors: colors.length > 0 ? colors : ['Unique'],
-        description: description.trim(),
-        imageUrl: selectedImage || DEFAULT_PRODUCT_IMAGE,
-      });
+      if (isEditMode && productToEdit) {
+        await updateClothingItem(productToEdit.id, {
+          name: cleanName,
+          category: category || productToEdit.category || availableCategories[0]?.slug || 'robes',
+          price: parsedPrice,
+          costPrice: parsedCostPrice,
+          stock: finalStock,
+          minStockAlert: parsedAlert,
+          sizes: activeSizes,
+          sizeStock: sizeStockMap,
+          colors: colors.length > 0 ? colors : ['Unique'],
+          description: description.trim(),
+          imageUrl: selectedImage || DEFAULT_PRODUCT_IMAGE,
+        });
+      } else {
+        await addClothingItem({
+          name: cleanName,
+          category: category || availableCategories[0]?.slug || 'robes',
+          price: parsedPrice,
+          ...(parsedCostPrice !== undefined ? { costPrice: parsedCostPrice } : {}),
+          stock: finalStock,
+          minStockAlert: parsedAlert,
+          sizes: activeSizes,
+          ...(sizeStockMap ? { sizeStock: sizeStockMap } : {}),
+          colors: colors.length > 0 ? colors : ['Unique'],
+          description: description.trim(),
+          imageUrl: selectedImage || DEFAULT_PRODUCT_IMAGE,
+        });
+      }
 
       resetForm();
       onClose();
@@ -672,6 +810,28 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     ? 'Lien Web'
     : 'Modèle prédéfini';
 
+  // Live margin & stock delta previews
+  const livePriceNum = priceInput.trim() !== '' ? Number(priceInput) : NaN;
+  const liveCostNum = costPriceInput.trim() !== '' ? Number(costPriceInput) : NaN;
+  const hasLiveMargin =
+    canViewFinancials &&
+    Number.isFinite(livePriceNum) &&
+    livePriceNum >= 0 &&
+    Number.isFinite(liveCostNum) &&
+    liveCostNum >= 0;
+  const liveMarginValue = hasLiveMargin ? livePriceNum - liveCostNum : null;
+  const liveMarginPct =
+    hasLiveMargin && livePriceNum > 0
+      ? Math.round(((livePriceNum - liveCostNum) / livePriceNum) * 100)
+      : null;
+
+  const previewTargetStock =
+    stockMode === 'simple'
+      ? Math.max(0, parseInt(simpleStockInput, 10) || 0)
+      : totalCalculatedStock;
+  const editStockDelta =
+    isEditMode && productToEdit ? previewTargetStock - (Number(productToEdit.stock) || 0) : 0;
+
   if (!isOpen) return null;
 
   return (
@@ -680,11 +840,30 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4 bg-white">
           <div className="min-w-0">
-            <h2 className="text-base font-bold text-slate-900 tracking-tight">
-              Ajouter un nouveau vêtement
-            </h2>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-base font-bold text-slate-900 tracking-tight">
+                {isEditMode ? 'Modifier la fiche article' : 'Ajouter un nouveau vêtement'}
+              </h2>
+              {isEditMode && productToEdit?.sku && (
+                <button
+                  type="button"
+                  onClick={handleCopySku}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 border border-slate-200 text-[10px] font-mono font-bold text-slate-700 cursor-pointer transition-colors"
+                  title="Copier la référence SKU"
+                >
+                  <span>{productToEdit.sku}</span>
+                  {skuCopied ? (
+                    <Check className="w-3 h-3 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3 h-3 text-slate-400" />
+                  )}
+                </button>
+              )}
+            </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Catalogue &amp; Stock · Seuls le nom, la catégorie, le prix de vente et le stock sont requis.
+              {isEditMode
+                ? 'Modifiez le nom, la catégorie, les prix, le stock, la photo ou les détails. Toute modification est tracée.'
+                : 'Catalogue & Stock · Seuls le nom, la catégorie, le prix de vente et le stock sont requis.'}
             </p>
           </div>
           <button
@@ -914,17 +1093,59 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
             </div>
           </div>
 
+          {/* Live margin preview (only visible if user has financial report permission) */}
+          {canViewFinancials && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs -mt-1">
+              <span className="text-slate-600 font-medium">Marge brute estimée :</span>
+              {liveMarginValue !== null ? (
+                <span
+                  className={`font-mono tabular-nums font-bold ${
+                    liveMarginValue < 0 ? 'text-rose-600' : 'text-emerald-700'
+                  }`}
+                >
+                  {liveMarginValue >= 0 ? '+' : ''}
+                  {liveMarginValue.toLocaleString('fr-FR')} FCFA
+                  {liveMarginPct !== null ? ` (${liveMarginPct}%)` : ''}
+                </span>
+              ) : (
+                <span className="text-[11px] text-slate-400">
+                  Non renseigné (marge masquée)
+                </span>
+              )}
+            </div>
+          )}
+
           {/* 4. Gestion du stock : Stock total simple (défaut) ou Tailles numériques (facultatif) */}
           <div className="pt-4 border-t border-slate-200 space-y-3.5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div>
                 <p className="font-semibold text-slate-900 text-xs flex items-center gap-1.5">
                   <Boxes className="w-4 h-4 text-blue-600" />
-                  <span>Stock initial <span className="text-rose-600">*</span></span>
+                  <span>
+                    {isEditMode ? 'Stock actuel' : 'Stock initial'}{' '}
+                    <span className="text-rose-600">*</span>
+                  </span>
                 </p>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  Saisissez un stock total simple ou détaillez par tailles en option.
-                </p>
+                {isEditMode && productToEdit ? (
+                  <p className="text-[11px] text-slate-600 mt-0.5 font-mono tabular-nums">
+                    Ancien : {productToEdit.stock} → Nouveau : {previewTargetStock}{' '}
+                    <span
+                      className={`font-bold ${
+                        editStockDelta > 0
+                          ? 'text-emerald-700'
+                          : editStockDelta < 0
+                          ? 'text-rose-600'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      ({editStockDelta > 0 ? `+${editStockDelta}` : editStockDelta})
+                    </span>
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Saisissez un stock total simple ou détaillez par tailles en option.
+                  </p>
+                )}
               </div>
 
               {/* Segmented mode control */}
@@ -1579,11 +1800,12 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
           </div>
 
           {/* Alert if no permission */}
-          {!canCreate && (
+          {!canSubmit && (
             <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700 flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span>
-                <strong>Accès restreint :</strong> votre profil ne permet pas d&apos;ajouter un article.
+                <strong>Accès restreint :</strong> votre profil ne permet pas{' '}
+                {isEditMode ? 'de modifier cet article.' : "d'ajouter un article."}
               </span>
             </div>
           )}
@@ -1599,19 +1821,27 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={!canCreate || isProcessingImage || isSubmitting}
+              disabled={!canSubmit || isProcessingImage || isSubmitting}
               className={`px-4 py-2 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 ${
-                canCreate && !isProcessingImage && !isSubmitting
+                canSubmit && !isProcessingImage && !isSubmitting
                   ? 'bg-blue-600 hover:bg-blue-700 text-white cursor-pointer'
                   : 'bg-slate-200 text-slate-400 cursor-not-allowed'
               }`}
             >
               {isSubmitting ? (
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : isEditMode ? (
+                <Save className="w-4 h-4" />
               ) : (
                 <Plus className="w-4 h-4" />
               )}
-              <span>{isSubmitting ? 'Enregistrement...' : 'Enregistrer le vêtement'}</span>
+              <span>
+                {isSubmitting
+                  ? 'Enregistrement...'
+                  : isEditMode
+                  ? 'Enregistrer les modifications'
+                  : 'Enregistrer le vêtement'}
+              </span>
             </button>
           </div>
         </form>

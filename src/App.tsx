@@ -28,7 +28,7 @@ import { usePWAInstall } from './hooks/usePWAInstall';
 import { OpenCashSessionModal } from './components/OpenCashSessionModal';
 import { CashRegisterModal } from './components/CashRegisterModal';
 import { CashClosingDetailsModal } from './components/CashClosingDetailsModal';
-import { CashRegisterClosing, Order } from './types';
+import { CashRegisterClosing, ClothingItem, Order } from './types';
 
 const AppContent: React.FC = () => {
   const { 
@@ -58,6 +58,7 @@ const AppContent: React.FC = () => {
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isNewProductOpen, setIsNewProductOpen] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<ClothingItem | null>(null);
   const [isAuditLogOpen, setIsAuditLogOpen] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [isTeamModalOpen, setIsTeamModalOpen] = useState(false);
@@ -288,7 +289,10 @@ const AppContent: React.FC = () => {
           {activeTab === 'dashboard' && (
             <DashboardView
               onOpenNewOrder={() => setIsCartOpen(true)}
-              onOpenNewProduct={() => setIsNewProductOpen(true)}
+              onOpenNewProduct={() => {
+                setEditingProduct(null);
+                setIsNewProductOpen(true);
+              }}
               onViewInvoice={handleViewInvoice}
               onOpenExportModal={handleOpenExportModal}
             />
@@ -296,8 +300,15 @@ const AppContent: React.FC = () => {
 
         {activeTab === 'catalogue' && (
           <CatalogView
-            onOpenNewProduct={() => setIsNewProductOpen(true)}
+            onOpenNewProduct={() => {
+              setEditingProduct(null);
+              setIsNewProductOpen(true);
+            }}
             onOpenCart={() => setIsCartOpen(true)}
+            onEditProduct={(item) => {
+              setEditingProduct(item);
+              setIsNewProductOpen(true);
+            }}
           />
         )}
 
@@ -332,7 +343,16 @@ const AppContent: React.FC = () => {
         )}
 
         {activeTab === 'inventaire' && (
-          <InventoryView onOpenNewProduct={() => setIsNewProductOpen(true)} />
+          <InventoryView
+            onOpenNewProduct={() => {
+              setEditingProduct(null);
+              setIsNewProductOpen(true);
+            }}
+            onEditProduct={(item) => {
+              setEditingProduct(item);
+              setIsNewProductOpen(true);
+            }}
+          />
         )}
 
         {activeTab === 'abonnement' && (
@@ -387,10 +407,14 @@ const AppContent: React.FC = () => {
         onRequestOpenCashRegister={() => setIsOpenCashModalOpen(true)}
       />
 
-      {/* Modal: New Clothing Product */}
+      {/* Modal: New / Edit Clothing Product */}
       <NewProductModal
         isOpen={isNewProductOpen}
-        onClose={() => setIsNewProductOpen(false)}
+        productToEdit={editingProduct}
+        onClose={() => {
+          setIsNewProductOpen(false);
+          setEditingProduct(null);
+        }}
       />
 
       {/* Modal: Audit Log */}

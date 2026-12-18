@@ -36,7 +36,10 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() > 0 && id.size() <= 128;
+      return id is string &&
+        id.size() > 0 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-\\.]+$');
     }
 
     function hasUserProfile() {
@@ -48,12 +51,13 @@ service cloud.firestore {
       return hasUserProfile() ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data : {};
     }
 
-    function callerRole() {
-      return 'role' in userProfile() ? userProfile().role : 'owner';
+    // Fail-closed global role (NEVER defaults to 'owner')
+    function callerGlobalRole() {
+      return 'role' in userProfile() && userProfile().role is string ? userProfile().role : '';
     }
 
     function callerBoutiqueId() {
-      return 'boutiqueId' in userProfile() ? userProfile().boutiqueId : '';
+      return 'boutiqueId' in userProfile() && userProfile().boutiqueId is string ? userProfile().boutiqueId : '';
     }
 
     function hasStoreAccessInProfile(targetStoreId) {
@@ -72,27 +76,75 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/boutiques/$(boutiqueId)) && (
           ('ownerId' in get(/databases/$(database)/documents/boutiques/$(boutiqueId)).data &&
            get(/databases/$(database)/documents/boutiques/$(boutiqueId)).data.ownerId == request.auth.uid) ||
-          (request.auth.token.email != null && 'ownerEmail' in get(/databases/$(database)/documents/boutiques/$(boutiqueId)).data &&
+          (request.auth.token.email != null &&
+           'ownerEmail' in get(/databases/$(database)/documents/boutiques/$(boutiqueId)).data &&
+           get(/databases/$(database)/documents/boutiques/$(boutiqueId)).data.ownerEmail is string &&
            (get(/databases/$(database)/documents/boutiques/$(boutiqueId)).data.ownerEmail == request.auth.token.email ||
-            get(/databases/$(database)/documents/boutiques/$(boutiqueId)).data.ownerEmail == request.auth.token.email.lower()))
+            get(/databases/$(database)/documents/boutiques/$(boutiqueId)).data.ownerEmail.lower() == request.auth.token.email.lower()))
         );
     }
 
+    // Per-boutique membership document (/boutiques/{boutiqueId}/members/{uid})
+    function memberDocPath(boutiqueId) {
+      return /databases/$(database)/documents/boutiques/$(boutiqueId)/members/$(request.auth.uid);
+    }
+
+    function hasBoutiqueMemberDoc(boutiqueId) {
+      return isSignedIn() && boutiqueId is string && boutiqueId.size() > 0 && exists(memberDocPath(boutiqueId));
+    }
+
+    function boutiqueMemberData(boutiqueId) {
+      return get(memberDocPath(boutiqueId)).data;
+    }
+
+    function isBoutiqueMemberActive(boutiqueId) {
+      return hasBoutiqueMemberDoc(boutiqueId) &&
+        (!('status' in boutiqueMemberData(boutiqueId)) || boutiqueMemberData(boutiqueId).status == 'active');
+    }
+
+    // Effective role strictly scoped to the target boutique (prevents cross-boutique role leakage)
+    function effectiveBoutiqueRole(boutiqueId) {
+      return isSuperAdmin() ? 'superadmin'
+        : isBoutiqueOwner(boutiqueId) ? 'owner'
+        : hasBoutiqueMemberDoc(boutiqueId)
+          ? (isBoutiqueMemberActive(boutiqueId) && 'role' in boutiqueMemberData(boutiqueId) && boutiqueMemberData(boutiqueId).role is string
+              ? boutiqueMemberData(boutiqueId).role
+              : '')
+          : (hasStoreAccessInProfile(boutiqueId) ? callerGlobalRole() : '');
+    }
+
+    // If a per-boutique member document exists, its status is authoritative (instant suspension revocation)
     function isTenantMember(boutiqueId) {
       return isSignedIn() && (
         isSuperAdmin() ||
         (boutiqueId is string && boutiqueId.size() > 0 && isCallerActive() && (
-          hasStoreAccessInProfile(boutiqueId) ||
           isBoutiqueOwner(boutiqueId) ||
-          exists(/databases/$(database)/documents/boutiques/$(boutiqueId)/members/$(request.auth.uid))
+          (hasBoutiqueMemberDoc(boutiqueId)
+            ? isBoutiqueMemberActive(boutiqueId)
+            : hasStoreAccessInProfile(boutiqueId))
         ))
       );
     }
 
-    function hasCallerPermission(perm) {
+    function hasBoutiqueRole(boutiqueId, allowedRoles) {
       return isSuperAdmin() ||
-        callerRole() == 'owner' ||
-        ('customPermissions' in userProfile() && userProfile().customPermissions.hasAny([perm]));
+        isBoutiqueOwner(boutiqueId) ||
+        (isTenantMember(boutiqueId) && effectiveBoutiqueRole(boutiqueId) in allowedRoles);
+    }
+
+    function isValidInvitationAcceptance(invId, targetStoreId, targetRole) {
+      return isSignedIn() &&
+        request.auth.token.email != null &&
+        invId is string &&
+        isValidId(invId) &&
+        exists(/databases/$(database)/documents/store_invitations/$(invId)) &&
+        get(/databases/$(database)/documents/store_invitations/$(invId)).data.storeId == targetStoreId &&
+        get(/databases/$(database)/documents/store_invitations/$(invId)).data.status == 'pending' &&
+        get(/databases/$(database)/documents/store_invitations/$(invId)).data.email is string &&
+        get(/databases/$(database)/documents/store_invitations/$(invId)).data.email.lower() == request.auth.token.email.lower() &&
+        targetRole is string &&
+        targetRole == get(/databases/$(database)/documents/store_invitations/$(invId)).data.role &&
+        !(targetRole in ['owner', 'superadmin', 'platform_admin']);
     }
 
     // --- Collections & Multi-Boutique Isolation ---
@@ -102,7 +154,7 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(userId) && (
         isSuperAdmin() ||
         isSelf(userId) ||
-        (isCallerActive() && callerRole() in ['owner', 'admin'] && 'boutiqueId' in existing() && isTenantMember(existing().boutiqueId))
+        (isCallerActive() && 'boutiqueId' in existing() && hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin']))
       );
 
       allow list: if isSignedIn() && (
@@ -116,18 +168,21 @@ service cloud.firestore {
         isSuperAdmin() ||
         (
           !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) &&
-          (isSelf(userId) || (isCallerActive() && callerRole() in ['owner', 'admin']))
+          (
+            isSelf(userId) ||
+            (isCallerActive() && 'boutiqueId' in incoming() && hasBoutiqueRole(incoming().boutiqueId, ['owner', 'admin']))
+          )
         )
       );
 
-      // STRICT GUARD: Non-SuperAdmin can NEVER elevate to superadmin or platform_admin or alter own role
+      // STRICT GUARD: Non-SuperAdmin can NEVER elevate to superadmin/platform_admin or alter own role
       allow update: if isSignedIn() && isValidId(userId) && (
         isSuperAdmin() ||
         (
           !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) &&
           (
             (isSelf(userId) && (!('role' in incoming()) || !('role' in existing()) || incoming().role == existing().role)) ||
-            (isCallerActive() && callerRole() in ['owner', 'admin'] && 'boutiqueId' in existing() && isTenantMember(existing().boutiqueId))
+            (isCallerActive() && 'boutiqueId' in existing() && hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin']))
           )
         )
       );
@@ -142,8 +197,11 @@ service cloud.firestore {
         ('ownerId' in existing() && existing().ownerId == request.auth.uid) ||
         (request.auth.token.email != null && 'ownerEmail' in existing() &&
           (existing().ownerEmail == request.auth.token.email || existing().ownerEmail == request.auth.token.email.lower())) ||
-        hasStoreAccessInProfile(boutiqueId) ||
-        exists(/databases/$(database)/documents/boutiques/$(boutiqueId)/members/$(request.auth.uid))
+        (isCallerActive() && (
+          hasBoutiqueMemberDoc(boutiqueId)
+            ? isBoutiqueMemberActive(boutiqueId)
+            : hasStoreAccessInProfile(boutiqueId)
+        ))
       );
 
       allow list: if isSignedIn() && (
@@ -172,56 +230,58 @@ service cloud.firestore {
       // Multi-tenant subcollections under /boutiques/{boutiqueId}
       match /orders/{orderId} {
         allow get: if isSignedIn() && isValidId(orderId) && isTenantMember(boutiqueId);
-        allow list: if isSignedIn() && (isSuperAdmin() || hasStoreAccessInProfile(boutiqueId));
-        allow create, update: if isSignedIn() && isValidId(orderId) && (isTenantMember(boutiqueId) || isBoutiqueOwner(boutiqueId));
-        allow delete: if isSignedIn() && isValidId(orderId) && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(boutiqueId) ||
-          (isTenantMember(boutiqueId) && callerRole() in ['owner', 'admin'])
-        );
+        allow list: if isSignedIn() && isTenantMember(boutiqueId);
+        allow create, update: if isSignedIn() && isValidId(orderId) && isTenantMember(boutiqueId);
+        allow delete: if isSignedIn() && isValidId(orderId) && hasBoutiqueRole(boutiqueId, ['owner', 'admin']);
       }
 
       match /inventory/{itemId} {
         allow get: if isSignedIn() && isValidId(itemId) && isTenantMember(boutiqueId);
-        allow list: if isSignedIn() && (isSuperAdmin() || hasStoreAccessInProfile(boutiqueId));
-        allow create, update: if isSignedIn() && isValidId(itemId) && (isTenantMember(boutiqueId) || isBoutiqueOwner(boutiqueId));
-        allow delete: if isSignedIn() && isValidId(itemId) && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(boutiqueId) ||
-          (isTenantMember(boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
+        allow list: if isSignedIn() && isTenantMember(boutiqueId);
+        allow create: if isSignedIn() && isValidId(itemId) && hasBoutiqueRole(boutiqueId, ['owner', 'admin', 'manager', 'stock_manager']);
+        allow update: if isSignedIn() && isValidId(itemId) && (
+          hasBoutiqueRole(boutiqueId, ['owner', 'admin', 'manager', 'stock_manager']) ||
+          (isTenantMember(boutiqueId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'sizeStock']))
         );
+        allow delete: if isSignedIn() && isValidId(itemId) && hasBoutiqueRole(boutiqueId, ['owner', 'admin', 'manager']);
       }
 
       match /clothes/{clothId} {
         allow get: if isSignedIn() && isValidId(clothId) && isTenantMember(boutiqueId);
-        allow list: if isSignedIn() && (isSuperAdmin() || hasStoreAccessInProfile(boutiqueId));
-        allow create, update: if isSignedIn() && isValidId(clothId) && (isTenantMember(boutiqueId) || isBoutiqueOwner(boutiqueId));
-        allow delete: if isSignedIn() && isValidId(clothId) && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(boutiqueId) ||
-          (isTenantMember(boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
+        allow list: if isSignedIn() && isTenantMember(boutiqueId);
+        allow create: if isSignedIn() && isValidId(clothId) && hasBoutiqueRole(boutiqueId, ['owner', 'admin', 'manager', 'stock_manager']);
+        allow update: if isSignedIn() && isValidId(clothId) && (
+          hasBoutiqueRole(boutiqueId, ['owner', 'admin', 'manager', 'stock_manager']) ||
+          (isTenantMember(boutiqueId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'sizeStock']))
         );
+        allow delete: if isSignedIn() && isValidId(clothId) && hasBoutiqueRole(boutiqueId, ['owner', 'admin', 'manager']);
       }
 
       match /members/{memberId} {
         allow get: if isSignedIn() && isValidId(memberId) && (
           isSuperAdmin() || isSelf(memberId) || isBoutiqueOwner(boutiqueId) || isTenantMember(boutiqueId)
         );
-        allow list: if isSignedIn() && (
-          isSuperAdmin() || hasStoreAccessInProfile(boutiqueId) || isBoutiqueOwner(boutiqueId)
-        );
-        allow create, update: if isSignedIn() && isValidId(memberId) && (
+        allow list: if isSignedIn() && isTenantMember(boutiqueId);
+        allow create: if isSignedIn() && isValidId(memberId) && (
           isSuperAdmin() ||
-          isBoutiqueOwner(boutiqueId) ||
-          (isTenantMember(boutiqueId) && callerRole() in ['owner', 'admin']) ||
-          (isSelf(memberId) && 'invitationId' in incoming() && incoming().invitationId is string &&
-           exists(/databases/$(database)/documents/store_invitations/$(incoming().invitationId)))
+          (
+            !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) && (
+              isBoutiqueOwner(boutiqueId) ||
+              hasBoutiqueRole(boutiqueId, ['owner', 'admin']) ||
+              (isSelf(memberId) && 'invitationId' in incoming() && isValidInvitationAcceptance(incoming().invitationId, boutiqueId, incoming().role))
+            )
+          )
         );
-        allow delete: if isSignedIn() && isValidId(memberId) && (
+        allow update: if isSignedIn() && isValidId(memberId) && (
           isSuperAdmin() ||
-          isBoutiqueOwner(boutiqueId) ||
-          (isTenantMember(boutiqueId) && callerRole() in ['owner', 'admin'])
+          (
+            !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) &&
+            (!('storeId' in incoming()) || incoming().storeId == boutiqueId) &&
+            hasBoutiqueRole(boutiqueId, ['owner', 'admin']) &&
+            !(isSelf(memberId) && 'role' in incoming() && 'role' in existing() && incoming().role != existing().role)
+          )
         );
+        allow delete: if isSignedIn() && isValidId(memberId) && hasBoutiqueRole(boutiqueId, ['owner', 'admin']);
       }
     }
 
@@ -238,23 +298,17 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(orderId) &&
         'boutiqueId' in incoming() &&
         incoming().boutiqueId is string &&
-        incoming().boutiqueId.size() > 0 && (
-          isSuperAdmin() ||
-          isTenantMember(incoming().boutiqueId) ||
-          isBoutiqueOwner(incoming().boutiqueId)
-        );
+        incoming().boutiqueId.size() > 0 &&
+        isTenantMember(incoming().boutiqueId);
       allow update: if isSignedIn() && isValidId(orderId) && (
         ('boutiqueId' in existing() && existing().boutiqueId is string && existing().boutiqueId.size() > 0)
           ? ((!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
-             (isSuperAdmin() || isTenantMember(existing().boutiqueId) || isBoutiqueOwner(existing().boutiqueId)))
+             isTenantMember(existing().boutiqueId))
           : isSuperAdmin()
       );
       allow delete: if isSignedIn() && isValidId(orderId) && (
         isSuperAdmin() ||
-        ('boutiqueId' in existing() && (
-          isBoutiqueOwner(existing().boutiqueId) ||
-          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin'])
-        ))
+        ('boutiqueId' in existing() && hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin']))
       );
     }
 
@@ -271,23 +325,19 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(itemId) &&
         'boutiqueId' in incoming() &&
         incoming().boutiqueId is string &&
-        incoming().boutiqueId.size() > 0 && (
-          isSuperAdmin() ||
-          isTenantMember(incoming().boutiqueId) ||
-          isBoutiqueOwner(incoming().boutiqueId)
-        );
+        incoming().boutiqueId.size() > 0 &&
+        hasBoutiqueRole(incoming().boutiqueId, ['owner', 'admin', 'manager', 'stock_manager']);
       allow update: if isSignedIn() && isValidId(itemId) && (
         ('boutiqueId' in existing() && existing().boutiqueId is string && existing().boutiqueId.size() > 0)
-          ? ((!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
-             (isSuperAdmin() || isTenantMember(existing().boutiqueId) || isBoutiqueOwner(existing().boutiqueId)))
+          ? ((!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) && (
+              hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin', 'manager', 'stock_manager']) ||
+              (isTenantMember(existing().boutiqueId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'sizeStock']))
+            ))
           : isSuperAdmin()
       );
       allow delete: if isSignedIn() && isValidId(itemId) && (
         isSuperAdmin() ||
-        ('boutiqueId' in existing() && (
-          isBoutiqueOwner(existing().boutiqueId) ||
-          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
-        ))
+        ('boutiqueId' in existing() && hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin', 'manager']))
       );
     }
 
@@ -308,25 +358,18 @@ service cloud.firestore {
         'clothingId' in incoming() &&
         incoming().clothingId is string &&
         incoming().clothingId.size() > 0 &&
+        'type' in incoming() &&
+        incoming().type is string &&
         'quantityDelta' in incoming() &&
-        incoming().quantityDelta is number && (
-          isSuperAdmin() ||
-          isTenantMember(incoming().boutiqueId) ||
-          isBoutiqueOwner(incoming().boutiqueId)
-        );
+        incoming().quantityDelta is number &&
+        isTenantMember(incoming().boutiqueId);
       allow update: if isSignedIn() && isValidId(movementId) &&
         'boutiqueId' in existing() &&
-        (!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(existing().boutiqueId) ||
-          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
-        );
+        (!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
+        hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin', 'manager', 'stock_manager']);
       allow delete: if isSignedIn() && isValidId(movementId) && (
         isSuperAdmin() ||
-        ('boutiqueId' in existing() && (
-          isBoutiqueOwner(existing().boutiqueId) ||
-          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin'])
-        ))
+        ('boutiqueId' in existing() && hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin']))
       );
     }
 
@@ -343,23 +386,25 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(clothId) &&
         'boutiqueId' in incoming() &&
         incoming().boutiqueId is string &&
-        incoming().boutiqueId.size() > 0 && (
-          isSuperAdmin() ||
-          isTenantMember(incoming().boutiqueId) ||
-          isBoutiqueOwner(incoming().boutiqueId)
-        );
+        incoming().boutiqueId.size() > 0 &&
+        (!('price' in incoming()) || (incoming().price is number && incoming().price >= 0)) &&
+        (!('stock' in incoming()) || (incoming().stock is number && incoming().stock >= 0)) &&
+        hasBoutiqueRole(incoming().boutiqueId, ['owner', 'admin', 'manager', 'stock_manager']);
       allow update: if isSignedIn() && isValidId(clothId) && (
         ('boutiqueId' in existing() && existing().boutiqueId is string && existing().boutiqueId.size() > 0)
-          ? ((!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
-             (isSuperAdmin() || isTenantMember(existing().boutiqueId) || isBoutiqueOwner(existing().boutiqueId)))
+          ? (
+              (!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
+              (!('price' in incoming()) || (incoming().price is number && incoming().price >= 0)) &&
+              (!('stock' in incoming()) || (incoming().stock is number && incoming().stock >= 0)) && (
+                hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin', 'manager', 'stock_manager']) ||
+                (isTenantMember(existing().boutiqueId) && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'sizeStock']))
+              )
+            )
           : isSuperAdmin()
       );
       allow delete: if isSignedIn() && isValidId(clothId) && (
         isSuperAdmin() ||
-        ('boutiqueId' in existing() && (
-          isBoutiqueOwner(existing().boutiqueId) ||
-          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin', 'manager'])
-        ))
+        ('boutiqueId' in existing() && hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin', 'manager']))
       );
     }
 
@@ -384,26 +429,29 @@ service cloud.firestore {
         incoming().storeId is string &&
         incoming().storeId.size() > 0 && (
           isSuperAdmin() ||
-          isBoutiqueOwner(incoming().storeId) ||
-          (isTenantMember(incoming().storeId) && callerRole() in ['owner', 'admin']) ||
-          ('userId' in incoming() && incoming().userId == request.auth.uid &&
-           'invitationId' in incoming() && incoming().invitationId is string &&
-           exists(/databases/$(database)/documents/store_invitations/$(incoming().invitationId)) &&
-           get(/databases/$(database)/documents/store_invitations/$(incoming().invitationId)).data.storeId == incoming().storeId)
+          (
+            !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) && (
+              hasBoutiqueRole(incoming().storeId, ['owner', 'admin']) ||
+              ('userId' in incoming() &&
+               incoming().userId == request.auth.uid &&
+               'invitationId' in incoming() &&
+               isValidInvitationAcceptance(incoming().invitationId, incoming().storeId, incoming().role))
+            )
+          )
         );
       allow update: if isSignedIn() && isValidId(memberId) &&
         'storeId' in existing() &&
         (!('storeId' in incoming()) || incoming().storeId == existing().storeId) && (
           isSuperAdmin() ||
-          isBoutiqueOwner(existing().storeId) ||
-          (isTenantMember(existing().storeId) && callerRole() in ['owner', 'admin'])
+          (
+            !('role' in incoming() && incoming().role in ['superadmin', 'platform_admin']) &&
+            hasBoutiqueRole(existing().storeId, ['owner', 'admin']) &&
+            !('userId' in existing() && existing().userId == request.auth.uid && 'role' in incoming() && 'role' in existing() && incoming().role != existing().role)
+          )
         );
       allow delete: if isSignedIn() && isValidId(memberId) &&
-        'storeId' in existing() && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(existing().storeId) ||
-          (isTenantMember(existing().storeId) && callerRole() in ['owner', 'admin'])
-        );
+        'storeId' in existing() &&
+        hasBoutiqueRole(existing().storeId, ['owner', 'admin']);
     }
 
     // Store Invitations (Boutique-scoped team invitations)
@@ -423,27 +471,24 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(invitationId) &&
         'storeId' in incoming() &&
         incoming().storeId is string &&
-        incoming().storeId.size() > 0 && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(incoming().storeId) ||
-          (isTenantMember(incoming().storeId) && callerRole() in ['owner', 'admin', 'manager'])
-        );
+        incoming().storeId.size() > 0 &&
+        !('role' in incoming() && incoming().role in ['owner', 'superadmin', 'platform_admin']) &&
+        hasBoutiqueRole(incoming().storeId, ['owner', 'admin', 'manager']);
       allow update: if isSignedIn() && isValidId(invitationId) &&
         'storeId' in existing() &&
         (!('storeId' in incoming()) || incoming().storeId == existing().storeId) && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(existing().storeId) ||
-          (isTenantMember(existing().storeId) && callerRole() in ['owner', 'admin', 'manager']) ||
-          (request.auth.token.email != null && 'email' in existing() &&
-           (existing().email == request.auth.token.email || existing().email == request.auth.token.email.lower()) &&
-           incoming().status == 'accepted')
+          hasBoutiqueRole(existing().storeId, ['owner', 'admin', 'manager']) ||
+          (
+            request.auth.token.email != null &&
+            'email' in existing() &&
+            (existing().email == request.auth.token.email || existing().email == request.auth.token.email.lower()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status']) &&
+            incoming().status == 'accepted'
+          )
         );
       allow delete: if isSignedIn() && isValidId(invitationId) &&
-        'storeId' in existing() && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(existing().storeId) ||
-          (isTenantMember(existing().storeId) && callerRole() in ['owner', 'admin', 'manager'])
-        );
+        'storeId' in existing() &&
+        hasBoutiqueRole(existing().storeId, ['owner', 'admin', 'manager']);
     }
 
     // Store Custom Categories (Boutique-scoped product categories, uses storeId)
@@ -467,25 +512,16 @@ service cloud.firestore {
         'label' in incoming() &&
         incoming().label is string &&
         incoming().label.size() >= 2 &&
-        incoming().label.size() <= 60 && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(incoming().storeId) ||
-          (isTenantMember(incoming().storeId) && callerRole() in ['owner', 'admin', 'manager', 'stock_manager'])
-        );
+        incoming().label.size() <= 60 &&
+        hasBoutiqueRole(incoming().storeId, ['owner', 'admin', 'manager', 'stock_manager']);
       allow update: if isSignedIn() && isValidId(categoryId) &&
         'storeId' in existing() &&
         (!('storeId' in incoming()) || incoming().storeId == existing().storeId) &&
-        (!('label' in incoming()) || (incoming().label is string && incoming().label.size() >= 2 && incoming().label.size() <= 60)) && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(existing().storeId) ||
-          (isTenantMember(existing().storeId) && callerRole() in ['owner', 'admin', 'manager', 'stock_manager'])
-        );
+        (!('label' in incoming()) || (incoming().label is string && incoming().label.size() >= 2 && incoming().label.size() <= 60)) &&
+        hasBoutiqueRole(existing().storeId, ['owner', 'admin', 'manager', 'stock_manager']);
       allow delete: if isSignedIn() && isValidId(categoryId) && (
         isSuperAdmin() ||
-        ('storeId' in existing() && (
-          isBoutiqueOwner(existing().storeId) ||
-          (isTenantMember(existing().storeId) && callerRole() in ['owner', 'admin'])
-        ))
+        ('storeId' in existing() && hasBoutiqueRole(existing().storeId, ['owner', 'admin']))
       );
     }
 
@@ -502,23 +538,17 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(clientId) &&
         'boutiqueId' in incoming() &&
         incoming().boutiqueId is string &&
-        incoming().boutiqueId.size() > 0 && (
-          isSuperAdmin() ||
-          isTenantMember(incoming().boutiqueId) ||
-          isBoutiqueOwner(incoming().boutiqueId)
-        );
+        incoming().boutiqueId.size() > 0 &&
+        isTenantMember(incoming().boutiqueId);
       allow update: if isSignedIn() && isValidId(clientId) && (
         ('boutiqueId' in existing() && existing().boutiqueId is string && existing().boutiqueId.size() > 0)
           ? ((!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
-             (isSuperAdmin() || isTenantMember(existing().boutiqueId) || isBoutiqueOwner(existing().boutiqueId)))
+             isTenantMember(existing().boutiqueId))
           : isSuperAdmin()
       );
       allow delete: if isSignedIn() && isValidId(clientId) && (
         isSuperAdmin() ||
-        ('boutiqueId' in existing() && (
-          isBoutiqueOwner(existing().boutiqueId) ||
-          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin'])
-        ))
+        ('boutiqueId' in existing() && hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin']))
       );
     }
 
@@ -535,24 +565,15 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(transactionId) &&
         'boutiqueId' in incoming() &&
         incoming().boutiqueId is string &&
-        incoming().boutiqueId.size() > 0 && (
-          isSuperAdmin() ||
-          isTenantMember(incoming().boutiqueId) ||
-          isBoutiqueOwner(incoming().boutiqueId)
-        );
+        incoming().boutiqueId.size() > 0 &&
+        isTenantMember(incoming().boutiqueId);
       allow update: if isSignedIn() && isValidId(transactionId) &&
         'boutiqueId' in existing() &&
-        (!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) && (
-          isSuperAdmin() ||
-          isBoutiqueOwner(existing().boutiqueId) ||
-          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin', 'accountant'])
-        );
+        (!('boutiqueId' in incoming()) || incoming().boutiqueId == existing().boutiqueId) &&
+        hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin', 'accountant']);
       allow delete: if isSignedIn() && isValidId(transactionId) && (
         isSuperAdmin() ||
-        ('boutiqueId' in existing() && (
-          isBoutiqueOwner(existing().boutiqueId) ||
-          (isTenantMember(existing().boutiqueId) && callerRole() in ['owner', 'admin'])
-        ))
+        ('boutiqueId' in existing() && hasBoutiqueRole(existing().boutiqueId, ['owner', 'admin']))
       );
     }
 
@@ -569,18 +590,12 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(closingId) &&
         'storeId' in incoming() &&
         incoming().storeId is string &&
-        incoming().storeId.size() > 0 && (
-          isSuperAdmin() ||
-          isTenantMember(incoming().storeId) ||
-          isBoutiqueOwner(incoming().storeId)
-        );
+        incoming().storeId.size() > 0 &&
+        isTenantMember(incoming().storeId);
       allow update: if isSignedIn() && isValidId(closingId) &&
         'storeId' in existing() &&
-        (!('storeId' in incoming()) || incoming().storeId == existing().storeId) && (
-          isSuperAdmin() ||
-          isTenantMember(existing().storeId) ||
-          isBoutiqueOwner(existing().storeId)
-        );
+        (!('storeId' in incoming()) || incoming().storeId == existing().storeId) &&
+        hasBoutiqueRole(existing().storeId, ['owner', 'admin', 'manager', 'accountant']);
       allow delete: if isSuperAdmin();
     }
 
@@ -602,21 +617,15 @@ service cloud.firestore {
         incoming().status == 'open' &&
         'openingCashFund' in incoming() &&
         incoming().openingCashFund is number &&
-        incoming().openingCashFund >= 0 && (
-          isSuperAdmin() ||
-          isTenantMember(incoming().storeId) ||
-          isBoutiqueOwner(incoming().storeId)
-        );
+        incoming().openingCashFund >= 0 &&
+        isTenantMember(incoming().storeId);
       allow update: if isSignedIn() && isValidId(sessionId) &&
         'storeId' in existing() &&
         (!('storeId' in incoming()) || incoming().storeId == existing().storeId) &&
         (!('openingCashFund' in incoming()) || incoming().openingCashFund == existing().openingCashFund) &&
         (!('status' in incoming()) || incoming().status in ['open', 'closed']) && (
           isSuperAdmin() ||
-          (existing().status == 'open' && (
-            isTenantMember(existing().storeId) ||
-            isBoutiqueOwner(existing().storeId)
-          ))
+          (existing().status == 'open' && isTenantMember(existing().storeId))
         );
       allow delete: if isSuperAdmin();
     }
@@ -634,11 +643,8 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(logId) &&
         'boutiqueId' in incoming() &&
         incoming().boutiqueId is string &&
-        incoming().boutiqueId.size() > 0 && (
-          isSuperAdmin() ||
-          isTenantMember(incoming().boutiqueId) ||
-          isBoutiqueOwner(incoming().boutiqueId)
-        );
+        incoming().boutiqueId.size() > 0 &&
+        isTenantMember(incoming().boutiqueId);
       allow update, delete: if isSuperAdmin();
     }
 
@@ -677,7 +683,7 @@ service cloud.firestore {
     // Platform Audit Logs (Immutable trace log for Super Admin actions)
     match /platform_audit_logs/{logId} {
       allow get, list: if isSuperAdmin();
-      allow create: if isSignedIn() && (isSuperAdmin() || isCallerActive());
+      allow create: if isSignedIn() && isCallerActive();
       allow update, delete: if isSuperAdmin();
     }
   }

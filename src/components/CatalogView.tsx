@@ -9,7 +9,8 @@ import {
   SlidersHorizontal, 
   AlertTriangle,
   ArrowRight,
-  Sparkles
+  Sparkles,
+  Pencil,
 } from 'lucide-react';
 import { ClothingCategory, ClothingItem } from '../types';
 import {
@@ -22,15 +23,23 @@ import {
 interface CatalogViewProps {
   onOpenNewProduct: () => void;
   onOpenCart: () => void;
+  onEditProduct?: (item: ClothingItem) => void;
 }
 
-export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOpenCart }) => {
+export const CatalogView: React.FC<CatalogViewProps> = ({
+  onOpenNewProduct,
+  onOpenCart,
+  onEditProduct,
+}) => {
   const {
     clothes,
     availableCategories,
     addToCart,
     cartItemCount,
     cartTotal,
+    currentUser,
+    currentBoutique,
+    storeMembers,
     hasPermission,
   } = useStore();
 
@@ -141,7 +150,19 @@ export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOp
     }, 2800);
   };
 
+  const cleanEmail = (currentUser.email || '').trim().toLowerCase();
+  const memberRecord = storeMembers.find(
+    (m) =>
+      m.storeId === currentBoutique.id &&
+      (m.userId === currentUser.id || (m.email && m.email.trim().toLowerCase() === cleanEmail))
+  );
+  const isMemberActive = !(memberRecord && memberRecord.status !== 'active');
+  const effectiveRole = memberRecord ? memberRecord.role : currentUser.role;
   const canCreateProduct = hasPermission('products.create');
+  const canEditProduct =
+    isMemberActive &&
+    (hasPermission('products.update') ||
+      ['owner', 'admin', 'manager', 'stock_manager'].includes(effectiveRole));
 
   return (
     <div className="pb-24 lg:pb-12">
@@ -326,6 +347,19 @@ export const CatalogView: React.FC<CatalogViewProps> = ({ onOpenNewProduct, onOp
                         </span>
                       )}
                     </div>
+
+                    {/* Quick edit icon button (visible to authorized roles) */}
+                    {canEditProduct && onEditProduct && (
+                      <button
+                        type="button"
+                        onClick={() => onEditProduct(item)}
+                        className="absolute top-3 left-3 w-8 h-8 rounded-lg bg-white/90 hover:bg-white backdrop-blur-md text-slate-700 hover:text-blue-700 shadow-xs flex items-center justify-center transition-colors cursor-pointer"
+                        title="Modifier la fiche article"
+                        aria-label={`Modifier ${item.name}`}
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    )}
 
                     {/* Category kicker */}
                     <div className="absolute bottom-3 left-3">
