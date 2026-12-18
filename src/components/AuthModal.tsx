@@ -207,6 +207,57 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const effectiveAuthUid = firebaseUser?.uid || (isLoggedIn && currentUser.id !== 'guest' ? currentUser.id : null);
   const hasAuthenticatedAccount = Boolean(effectiveAuthUid);
 
+  // Pre-fill applicant name/phone when signed in
+  useEffect(() => {
+    if (!isOpen || !hasAuthenticatedAccount) return;
+    const fallbackName = firebaseUser?.displayName || (currentUser.id !== 'guest' ? currentUser.name : '');
+    const fallbackPhone =
+      firebaseUser?.phoneNumber ||
+      (currentUser.id !== 'guest' && currentUser.phone && currentUser.phone !== '+221 77 000 00 00'
+        ? currentUser.phone
+        : '');
+    if (!inviteApplicantName && fallbackName) setInviteApplicantName(fallbackName);
+    if (!inviteApplicantPhone && fallbackPhone) setInviteApplicantPhone(fallbackPhone);
+  }, [isOpen, hasAuthenticatedAccount, firebaseUser?.displayName, firebaseUser?.phoneNumber, currentUser?.id, currentUser?.name, currentUser?.phone, inviteApplicantName, inviteApplicantPhone]);
+
+  // Real-time listener: when owner approves or rejects the waiting code, update immediately!
+  useEffect(() => {
+    if (!isOpen || !waitingInviteInfo?.code || waitingInviteInfo.status !== 'awaiting_approval' || !effectiveAuthUid) {
+      return;
+    }
+    const unsub = subscribeToInvitationCode(waitingInviteInfo.code, async (lookup) => {
+      if (!lookup) {
+        setWaitingInviteInfo(null);
+        setInviteMsg({ type: 'error', text: "Cette invitation a été annulée par le propriétaire." });
+        return;
+      }
+      if (lookup.status === 'accepted' && lookup.requestedByUserId === effectiveAuthUid) {
+        setWaitingInviteInfo((prev) => (prev ? { ...prev, status: 'accepted' } : null));
+        setInviteMsg({
+          type: 'success',
+          text: `Accès validé ! Ouverture de ${lookup.storeName}...`,
+        });
+        const ok = await finalizeApprovedBoutiqueAccess(lookup.storeId);
+        if (ok) {
+          try {
+            const url = new URL(window.location.href);
+            url.searchParams.delete('invite');
+            window.history.replaceState({}, '', url.toString());
+          } catch {}
+          setTimeout(() => onClose(), 900);
+        }
+      } else if (lookup.status === 'rejected') {
+        setWaitingInviteInfo((prev) => (prev ? { ...prev, status: 'rejected' } : null));
+        setInviteMsg({
+          type: 'error',
+          text: "Votre demande d'accès a été refusée par le propriétaire.",
+        });
+      }
+    });
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, waitingInviteInfo?.code, waitingInviteInfo?.status, effectiveAuthUid]);
+
   if (!isOpen) return null;
 
   // Handle Login
@@ -470,58 +521,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setForgotMsg({ type: 'error', text: res.message });
     }
   };
-
-  // Pre-fill applicant name/phone when signed in
-  useEffect(() => {
-    if (hasAuthenticatedAccount) {
-      const fallbackName = firebaseUser?.displayName || (currentUser.id !== 'guest' ? currentUser.name : '');
-      const fallbackPhone =
-        firebaseUser?.phoneNumber ||
-        (currentUser.id !== 'guest' && currentUser.phone && currentUser.phone !== '+221 77 000 00 00'
-          ? currentUser.phone
-          : '');
-      if (!inviteApplicantName && fallbackName) setInviteApplicantName(fallbackName);
-      if (!inviteApplicantPhone && fallbackPhone) setInviteApplicantPhone(fallbackPhone);
-    }
-  }, [hasAuthenticatedAccount, firebaseUser?.displayName, firebaseUser?.phoneNumber, currentUser?.id, currentUser?.name, currentUser?.phone, inviteApplicantName, inviteApplicantPhone]);
-
-  // Real-time listener: when owner approves or rejects the waiting code, update immediately!
-  useEffect(() => {
-    if (!waitingInviteInfo?.code || waitingInviteInfo.status !== 'awaiting_approval' || !effectiveAuthUid) {
-      return;
-    }
-    const unsub = subscribeToInvitationCode(waitingInviteInfo.code, async (lookup) => {
-      if (!lookup) {
-        setWaitingInviteInfo(null);
-        setInviteMsg({ type: 'error', text: "Cette invitation a été annulée par le propriétaire." });
-        return;
-      }
-      if (lookup.status === 'accepted' && lookup.requestedByUserId === effectiveAuthUid) {
-        setWaitingInviteInfo((prev) => (prev ? { ...prev, status: 'accepted' } : null));
-        setInviteMsg({
-          type: 'success',
-          text: `Accès validé ! Ouverture de ${lookup.storeName}...`,
-        });
-        const ok = await finalizeApprovedBoutiqueAccess(lookup.storeId);
-        if (ok) {
-          try {
-            const url = new URL(window.location.href);
-            url.searchParams.delete('invite');
-            window.history.replaceState({}, '', url.toString());
-          } catch {}
-          setTimeout(() => onClose(), 900);
-        }
-      } else if (lookup.status === 'rejected') {
-        setWaitingInviteInfo((prev) => (prev ? { ...prev, status: 'rejected' } : null));
-        setInviteMsg({
-          type: 'error',
-          text: "Votre demande d'accès a été refusée par le propriétaire.",
-        });
-      }
-    });
-    return () => unsub();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [waitingInviteInfo?.code, waitingInviteInfo?.status, effectiveAuthUid]);
 
   // Handle Join Invitation Request
   const handleJoinSubmit = async (e?: React.FormEvent) => {
