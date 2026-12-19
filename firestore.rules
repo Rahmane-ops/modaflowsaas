@@ -150,12 +150,6 @@ service cloud.firestore {
         (!('requestedByEmail' in incomingData) || (incomingData.requestedByEmail is string && incomingData.requestedByEmail.size() <= 150)) &&
         (!('requestedByPhone' in incomingData) || (incomingData.requestedByPhone is string && incomingData.requestedByPhone.size() <= 50)) &&
         (!('requestedAt' in incomingData) || (incomingData.requestedAt is string && incomingData.requestedAt.size() <= 50)) &&
-        (
-          !('email' in existingData) ||
-          !(existingData.email is string) ||
-          existingData.email == '' ||
-          (request.auth.token.email != null && existingData.email.lower() == request.auth.token.email.lower())
-        ) &&
         'token' in existingData &&
         existingData.token is string &&
         isValidId(existingData.token) &&

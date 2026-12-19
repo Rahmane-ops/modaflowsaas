@@ -109,6 +109,8 @@ import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
+  signInAnonymously,
+  deleteUser,
   updateProfile,
   handleFirestoreError,
   OperationType,
@@ -170,6 +172,7 @@ import {
   isInvitationExpired,
   isValidWhatsAppPhone,
   normalizeInvitationCode,
+  normalizeWhatsAppPhone,
 } from '../utils/invitationUtils';
 
 interface CartItem extends OrderItem {}
@@ -284,6 +287,19 @@ interface StoreContextType {
     code: string,
     applicant?: { name?: string; phone?: string }
   ) => Promise<{
+    success: boolean;
+    status?: StoreInvitation['status'];
+    invitationCode?: string;
+    storeId?: string;
+    storeName?: string;
+    role?: UserRole;
+    message: string;
+  }>;
+  requestSimpleEmployeeJoin: (params: {
+    code: string;
+    name: string;
+    phone: string;
+  }) => Promise<{
     success: boolean;
     status?: StoreInvitation['status'];
     invitationCode?: string;
@@ -867,7 +883,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         const hasBoutique = isAuthorizedOwner || userBoutiques.length > 0;
 
+        const isSimpleEmpJoinInProgress =
+          localStorage.getItem('modaflow_employee_join_in_progress') === 'true';
+        const isSimpleEmpAccount =
+          fbUser.isAnonymous || userEmail.endsWith('@emp.modaflow.app');
+
         if (hasBoutique) {
+          try {
+            localStorage.removeItem('modaflow_pending_employee_invite');
+          } catch {}
           setIsLoggedIn(true);
           localStorage.setItem(STORAGE_KEYS.LOGGED_IN, 'true');
           setIsLandingPage(false);
@@ -901,14 +925,52 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, targetBtq.id);
             } catch {}
           }
+        } else if (isSimpleEmpJoinInProgress) {
+          // L'employé est en train d'envoyer sa demande d'accès : ne pas le rediriger
+          return;
         } else {
-          console.warn('⚡ [Auth Listener] Compte Firebase sans boutique enregistrée pour:', userEmail);
-          // Ne pas forcer la déconnexion si l'utilisateur est déjà en session active
-          const wasLoggedIn = localStorage.getItem(STORAGE_KEYS.LOGGED_IN) === 'true';
-          if (!wasLoggedIn) {
-            setIsLoggedIn(false);
-            localStorage.setItem(STORAGE_KEYS.LOGGED_IN, 'false');
-            setIsLandingPage(true);
+          // Vérifier si cet employé a une demande en attente de validation du propriétaire
+          let restoredPendingInvite = false;
+          try {
+            const rawPending = localStorage.getItem('modaflow_pending_employee_invite');
+            if (rawPending) {
+              const pending = JSON.parse(rawPending);
+              if (pending?.code && pending?.requestedByUserId === fbUser.uid) {
+                const lookup = await lookupInvitationCodeFromFirestore(pending.code);
+                if (lookup?.status === 'accepted' && lookup.requestedByUserId === fbUser.uid) {
+                  localStorage.removeItem('modaflow_pending_employee_invite');
+                  const bSnap = await getDoc(doc(db, 'boutiques', lookup.storeId));
+                  if (bSnap.exists()) {
+                    const targetBtq = { ...(bSnap.data() as BoutiqueTenant), id: bSnap.id };
+                    setBoutiques([targetBtq]);
+                    setCurrentBoutiqueState(targetBtq);
+                    setIsLoggedIn(true);
+                    setIsLandingPage(false);
+                    localStorage.setItem(STORAGE_KEYS.LOGGED_IN, 'true');
+                    localStorage.setItem(STORAGE_KEYS.IS_LANDING, 'false');
+                    localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, targetBtq.id);
+                    restoredPendingInvite = true;
+                  }
+                } else if (lookup?.status === 'awaiting_approval') {
+                  restoredPendingInvite = true;
+                  setAuthModalInitialTab('join');
+                  setAuthModalOpen(true);
+                } else {
+                  localStorage.removeItem('modaflow_pending_employee_invite');
+                }
+              }
+            }
+          } catch {}
+
+          if (!restoredPendingInvite) {
+            console.warn('⚡ [Auth Listener] Compte Firebase sans boutique enregistrée pour:', userEmail || fbUser.uid);
+            // Ne pas forcer la déconnexion si l'utilisateur est déjà en session active
+            const wasLoggedIn = localStorage.getItem(STORAGE_KEYS.LOGGED_IN) === 'true';
+            if (!wasLoggedIn && !isSimpleEmpAccount) {
+              setIsLoggedIn(false);
+              localStorage.setItem(STORAGE_KEYS.LOGGED_IN, 'false');
+              setIsLandingPage(true);
+            }
           }
         }
 
@@ -932,10 +994,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               } catch {}
             } else if (profile.role === 'superadmin' || profile.role === 'platform_admin') {
               // Sécurité renforcée : aucun tiers ne peut posséder le rôle superadmin
-              console.warn('⚡ [Sécurité SuperAdmin] Compte tiers avec rôle superadmin rétrogradé vers owner:', userEmail);
-              profile.role = 'owner';
-              profile.title = 'Propriétaire & Administrateur Boutique';
-              profile.avatar = '👑';
+              console.warn('⚡ [Sécurité SuperAdmin] Compte tiers avec rôle superadmin rétrogradé:', userEmail);
+              profile.role = isSimpleEmpAccount ? 'seller' : 'owner';
+              profile.title = isSimpleEmpAccount ? 'Employé' : 'Propriétaire & Administrateur Boutique';
+              profile.avatar = isSimpleEmpAccount ? '👤' : '👑';
               setIsSuperAdminViewOpenState(false);
               try {
                 localStorage.setItem('modaflow_is_superadmin_view_open', 'false');
@@ -975,22 +1037,33 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               }
               return [profile, ...prev];
             });
-          } else {
+          } else if (!isSimpleEmpJoinInProgress) {
             // Create user profile for new Firebase user
-            // RÈGLE OBLIGATOIRE : Seul abdourahmanebathily1@gmail.com reçoit superadmin. Tout autre utilisateur reçoit owner ou role invité.
+            // Un compte employé simple ne reçoit JAMAIS le rôle 'owner'
             const newProfile: UserAccount = {
               id: fbUser.uid,
-              name: fbUser.displayName || (isAuthorizedOwner ? 'Abdourahmane Bathily' : userEmail.split('@')[0] || 'Gérant de Boutique'),
-              email: fbUser.email || '',
-              phone: fbUser.phoneNumber || '+221 77 000 00 00',
-              role: isAuthorizedOwner ? 'superadmin' : 'owner',
-              title: isAuthorizedOwner ? 'Propriétaire & Super Administrateur SaaS' : 'Propriétaire & Administrateur',
-              avatar: isAuthorizedOwner ? '⚡' : '👑',
+              name:
+                fbUser.displayName ||
+                (isAuthorizedOwner
+                  ? 'Abdourahmane Bathily'
+                  : isSimpleEmpAccount
+                  ? 'Employé'
+                  : userEmail.split('@')[0] || 'Gérant de Boutique'),
+              email: isSimpleEmpAccount ? '' : fbUser.email || '',
+              phone: fbUser.phoneNumber || (isSimpleEmpAccount ? '' : '+221 77 000 00 00'),
+              role: isAuthorizedOwner ? 'superadmin' : isSimpleEmpAccount ? 'seller' : 'owner',
+              title: isAuthorizedOwner
+                ? 'Propriétaire & Super Administrateur SaaS'
+                : isSimpleEmpAccount
+                ? 'Employé'
+                : 'Propriétaire & Administrateur',
+              avatar: isAuthorizedOwner ? '⚡' : isSimpleEmpAccount ? '👤' : '👑',
               status: 'active',
-              emailVerified: fbUser.emailVerified || true,
+              emailVerified: isSimpleEmpAccount ? false : fbUser.emailVerified || true,
               createdAt: new Date().toISOString().substring(0, 10),
-              boutiqueId: userBoutiques[0]?.id,
+              boutiqueId: userBoutiques[0]?.id || '',
               storeIds: userBoutiques.map((b) => b.id).filter(Boolean),
+              isSimpleEmployee: isSimpleEmpAccount || undefined,
               activeSessions: [],
             };
             try {
@@ -2000,6 +2073,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const logoutUser = async () => {
+    try {
+      localStorage.removeItem('modaflow_pending_employee_invite');
+      localStorage.removeItem('modaflow_employee_join_in_progress');
+    } catch {}
     try {
       await firebaseSignOut(auth);
     } catch {}
@@ -5498,6 +5575,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
+  const isSimpleEmpEmail = (email?: string) =>
+    (email || '').trim().toLowerCase().endsWith('@emp.modaflow.app');
+
   const finalizeApprovedBoutiqueAccess = async (storeId: string): Promise<boolean> => {
     if (!auth.currentUser || !storeId) return false;
     const uid = auth.currentUser.uid;
@@ -5530,27 +5610,37 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         : {
             id: uid,
             name: memberName,
-            email: userEmail,
+            email: isSimpleEmpEmail(userEmail) ? '' : userEmail,
             phone: memberPhone,
             role: memberRole,
-            title: memberRole,
+            title: ROLE_LABELS[memberRole]?.label || memberRole,
             avatar: '👤',
             status: 'active',
-            emailVerified: Boolean(auth.currentUser.emailVerified),
+            emailVerified: isSimpleEmpEmail(userEmail) ? false : Boolean(auth.currentUser.emailVerified),
             createdAt: new Date().toISOString().substring(0, 10),
             boutiqueId: storeId,
             storeIds: [storeId],
+            isSimpleEmployee: isSimpleEmpEmail(userEmail) || auth.currentUser.isAnonymous || undefined,
           });
 
     const updatedUser: UserAccount = {
       ...baseUser,
       id: uid,
-      email: baseUser.email || userEmail,
+      email: isSimpleEmpEmail(baseUser.email) ? '' : baseUser.email || (isSimpleEmpEmail(userEmail) ? '' : userEmail),
       name: baseUser.name || memberName,
       phone: baseUser.phone || memberPhone,
       boutiqueId: storeId,
       storeIds: Array.from(new Set([...(baseUser.storeIds || []), storeId])),
+      isSimpleEmployee: baseUser.isSimpleEmployee || isSimpleEmpEmail(userEmail) || auth.currentUser.isAnonymous || undefined,
     };
+
+    try {
+      localStorage.removeItem('modaflow_pending_employee_invite');
+      localStorage.removeItem('modaflow_employee_join_in_progress');
+      localStorage.setItem(STORAGE_KEYS.LOGGED_IN, 'true');
+      localStorage.setItem(STORAGE_KEYS.IS_LANDING, 'false');
+      localStorage.setItem(STORAGE_KEYS.CURRENT_BOUTIQUE_ID, storeId);
+    } catch {}
 
     setCurrentUserState(updatedUser);
     setIsLoggedIn(true);
@@ -5740,6 +5830,223 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       role: lookup.role,
       message: `Demande envoyée pour ${lookup.storeName} ! Votre accès sera actif dès validation par le propriétaire.`,
     };
+  };
+
+  const requestSimpleEmployeeJoin = async (params: {
+    code: string;
+    name: string;
+    phone: string;
+  }): Promise<{
+    success: boolean;
+    status?: StoreInvitation['status'];
+    invitationCode?: string;
+    storeId?: string;
+    storeName?: string;
+    role?: UserRole;
+    message: string;
+  }> => {
+    const cleanCode = normalizeInvitationCode(params.code);
+    const cleanName = params.name.trim();
+    const cleanPhone = params.phone.trim();
+
+    if (!cleanCode || cleanCode.length < 4) {
+      return {
+        success: false,
+        message: "Veuillez renseigner le code d'invitation reçu sur WhatsApp (ex: MF-7K4P9X).",
+      };
+    }
+    if (!cleanName || cleanName.length < 2) {
+      return {
+        success: false,
+        message: 'Veuillez renseigner votre nom complet.',
+      };
+    }
+    if (!isValidWhatsAppPhone(cleanPhone)) {
+      return {
+        success: false,
+        message: 'Veuillez renseigner un numéro WhatsApp valide (ex: +221 77 123 45 67).',
+      };
+    }
+
+    // Si l'utilisateur est déjà connecté (employé qui revient ou compte existant), réutiliser la session
+    if (auth.currentUser) {
+      const res = await requestJoinWithInvitation(cleanCode, {
+        name: cleanName,
+        phone: cleanPhone,
+      });
+      if (res.success && res.status === 'awaiting_approval') {
+        try {
+          localStorage.setItem(
+            'modaflow_pending_employee_invite',
+            JSON.stringify({
+              code: res.invitationCode || cleanCode,
+              storeId: res.storeId,
+              storeName: res.storeName,
+              role: res.role,
+              requestedByUserId: auth.currentUser.uid,
+              name: cleanName,
+              phone: cleanPhone,
+            })
+          );
+        } catch {}
+      }
+      return res;
+    }
+
+    // Créer un compte employé simple SANS création de boutique
+    let createdUser: User | null = null;
+    try {
+      localStorage.setItem('modaflow_employee_join_in_progress', 'true');
+    } catch {}
+
+    try {
+      const codeSlug = cleanCode.toLowerCase().replace(/[^a-z0-9]/g, '') || 'code';
+      const phoneDigits = normalizeWhatsAppPhone(cleanPhone) || '00000000';
+      const randBytes = new Uint8Array(18);
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        crypto.getRandomValues(randBytes);
+      } else {
+        for (let i = 0; i < randBytes.length; i++) {
+          randBytes[i] = Math.floor(Math.random() * 256);
+        }
+      }
+      const randSecret = Array.from(randBytes)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      const randSuffix = randSecret.slice(0, 6);
+      const syntheticEmail = `emp.${codeSlug}.${phoneDigits}.${randSuffix}@emp.modaflow.app`;
+
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, syntheticEmail, randSecret);
+        createdUser = cred.user;
+      } catch (authErr: any) {
+        if (
+          authErr?.code === 'auth/operation-not-allowed' ||
+          authErr?.code === 'auth/admin-restricted-operation'
+        ) {
+          const anonCred = await signInAnonymously(auth);
+          createdUser = anonCred.user;
+        } else {
+          throw authErr;
+        }
+      }
+
+      if (!createdUser) {
+        throw new Error('Impossible de créer votre accès employé. Réessayez.');
+      }
+
+      updateProfile(createdUser, { displayName: cleanName }).catch(() => {});
+
+      const lookup = await lookupInvitationCodeFromFirestore(cleanCode);
+      if (!lookup) {
+        await deleteUser(createdUser).catch(() => firebaseSignOut(auth).catch(() => {}));
+        return {
+          success: false,
+          message: "Code d'invitation introuvable ou supprimé. Vérifiez le code reçu sur WhatsApp.",
+        };
+      }
+      if (isInvitationExpired(lookup.expiresAt) && lookup.status === 'pending') {
+        await deleteUser(createdUser).catch(() => firebaseSignOut(auth).catch(() => {}));
+        return {
+          success: false,
+          status: 'expired',
+          invitationCode: cleanCode,
+          message: "Ce code d'invitation a expiré. Demandez un nouveau code au propriétaire.",
+        };
+      }
+      if (['owner', 'superadmin', 'platform_admin'].includes(lookup.role)) {
+        await deleteUser(createdUser).catch(() => firebaseSignOut(auth).catch(() => {}));
+        return {
+          success: false,
+          message: 'Ce rôle ne peut pas être attribué par invitation.',
+        };
+      }
+      if (lookup.status !== 'pending') {
+        await deleteUser(createdUser).catch(() => firebaseSignOut(auth).catch(() => {}));
+        return {
+          success: false,
+          status: lookup.status,
+          message:
+            lookup.status === 'awaiting_approval'
+              ? 'Ce code est déjà en cours de validation par le propriétaire.'
+              : lookup.status === 'accepted'
+              ? "Ce code d'invitation a déjà été utilisé."
+              : "Cette demande d'accès a été refusée par le propriétaire.",
+        };
+      }
+
+      const employeeProfile: UserAccount = {
+        id: createdUser.uid,
+        name: cleanName,
+        email: '',
+        phone: cleanPhone,
+        role: lookup.role,
+        title: ROLE_LABELS[lookup.role]?.label || 'Employé',
+        avatar: '👤',
+        status: 'active',
+        emailVerified: false,
+        createdAt: new Date().toISOString().substring(0, 10),
+        boutiqueId: '',
+        storeIds: [],
+        isSimpleEmployee: true,
+        activeSessions: [],
+      };
+
+      await saveUserProfileToFirestore(employeeProfile);
+      setCurrentUserState(employeeProfile);
+
+      const requestedAt = new Date().toISOString();
+      await submitInvitationJoinRequestAtomic({
+        code: cleanCode,
+        invitationId: lookup.invitationId,
+        requestedByUserId: createdUser.uid,
+        requestedByName: cleanName,
+        requestedByEmail: '',
+        requestedByPhone: cleanPhone,
+        requestedAt,
+      });
+
+      try {
+        localStorage.setItem(
+          'modaflow_pending_employee_invite',
+          JSON.stringify({
+            code: cleanCode,
+            invitationId: lookup.invitationId,
+            storeId: lookup.storeId,
+            storeName: lookup.storeName,
+            role: lookup.role,
+            requestedByUserId: createdUser.uid,
+            name: cleanName,
+            phone: cleanPhone,
+          })
+        );
+      } catch {}
+
+      return {
+        success: true,
+        status: 'awaiting_approval',
+        invitationCode: cleanCode,
+        storeId: lookup.storeId,
+        storeName: lookup.storeName,
+        role: lookup.role,
+        message: `Demande envoyée pour ${lookup.storeName} ! Dès validation par le propriétaire, votre boutique s'ouvrira automatiquement.`,
+      };
+    } catch (err: any) {
+      if (createdUser) {
+        await deleteUser(createdUser).catch(() => firebaseSignOut(auth).catch(() => {}));
+      }
+      const msg = String(err?.message || '');
+      return {
+        success: false,
+        message: msg.toLowerCase().includes('permission')
+          ? "Impossible d'envoyer la demande d'accès. Vérifiez votre code ou contactez le propriétaire."
+          : msg || "Impossible de rejoindre la boutique avec ce code.",
+      };
+    } finally {
+      try {
+        localStorage.removeItem('modaflow_employee_join_in_progress');
+      } catch {}
+    }
   };
 
   const acceptInvitation = async (token: string) => {
@@ -6630,6 +6937,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         approveInvitation,
         rejectInvitation,
         requestJoinWithInvitation,
+        requestSimpleEmployeeJoin,
         finalizeApprovedBoutiqueAccess,
         acceptInvitation,
         authModalOpen,

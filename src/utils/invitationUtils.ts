@@ -93,12 +93,12 @@ export const buildInvitationWhatsAppUrl = (params: {
     ``,
     `Votre code d'invitation unique : *${params.code}*`,
     ``,
-    `Pour demander votre accès :`,
+    `Pour rejoindre la boutique :`,
     `1. Ouvrez le lien : ${link}`,
-    `2. Connectez-vous ou créez votre compte`,
-    `3. Saisissez le code *${params.code}* et envoyez votre demande`,
+    `2. Entrez le code *${params.code}*, votre nom et votre numéro WhatsApp`,
+    `3. Envoyez votre demande (aucune création de boutique nécessaire)`,
     ``,
-    `Dès validation par le propriétaire, votre accès sera activé automatiquement.`,
+    `Dès validation par le propriétaire, votre accès s'ouvrira automatiquement.`,
   ];
 
   const encodedText = encodeURIComponent(lines.join('\n'));

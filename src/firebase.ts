@@ -7,6 +7,8 @@ import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
+  signInAnonymously,
+  deleteUser,
   updateProfile,
   User 
 } from 'firebase/auth';
@@ -98,6 +100,8 @@ export {
   onAuthStateChanged,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
+  signInAnonymously,
+  deleteUser,
   updateProfile
 };
 export type { User };

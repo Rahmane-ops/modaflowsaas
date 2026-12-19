@@ -31,7 +31,7 @@ import {
 import { CreateBoutiqueModal } from './CreateBoutiqueModal';
 
 interface LandingPageProps {
-  onOpenAuth: (tab?: 'login' | 'register', planId?: 'starter' | 'pro' | 'enterprise') => void;
+  onOpenAuth: (tab?: 'login' | 'register' | 'join', planId?: 'starter' | 'pro' | 'enterprise') => void;
   onEnterDashboard: () => void;
 }
 
@@ -253,8 +253,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onOpenAuth, onEnterDas
           Finis les cahiers perdus et les erreurs de calcul. Enregistrez vos ventes en 10 secondes, partagez le reçu sur WhatsApp, gérez vos stocks et suivez vos encaissements <span className="font-bold text-slate-900">Wave, Orange Money & Espèces</span>.
         </p>
 
-        {/* Big Obvious Action Button - Bouton CRÉER MA BOUTIQUE proéminent */}
-        <div className="flex flex-col sm:flex-row items-center justify-center gap-3.5 mb-10">
+        {/* Primary Owner CTA + Simple Employee Join CTA */}
+        <div className="flex flex-col sm:flex-row items-center justify-center gap-3 mb-10">
           <button
             onClick={() => handleOpenCreateBoutique('pro')}
             className="w-full sm:w-auto px-8 py-3.5 bg-blue-600 hover:bg-blue-700 active:scale-98 text-white font-bold text-sm sm:text-base rounded-xl shadow-md shadow-blue-600/20 transition-all flex items-center justify-center gap-2.5 cursor-pointer group"
@@ -262,6 +262,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onOpenAuth, onEnterDas
             <Store className="w-5 h-5 text-blue-100 group-hover:scale-105 transition-transform" />
             <span>Créer ma boutique</span>
             <ArrowRight className="w-4 h-4 text-white group-hover:translate-x-0.5 transition-transform" />
+          </button>
+          <button
+            onClick={() => onOpenAuth('join')}
+            className="w-full sm:w-auto px-6 py-3.5 bg-white hover:bg-slate-50 active:scale-98 text-slate-900 font-bold text-sm border border-slate-300 rounded-xl shadow-2xs transition-all flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <Users className="w-4 h-4 text-slate-700" />
+            <span>Rejoindre avec un code (Employé)</span>
           </button>
         </div>
 
@@ -824,6 +831,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onOpenAuth, onEnterDas
             >
               <Store className="w-3.5 h-3.5" />
               <span>Créer ma boutique</span>
+            </button>
+            <button onClick={() => onOpenAuth('join')} className="hover:text-slate-900 cursor-pointer">
+              Rejoindre (Employé)
             </button>
             <button onClick={() => onOpenAuth('login')} className="hover:text-slate-900 cursor-pointer">
               Connexion

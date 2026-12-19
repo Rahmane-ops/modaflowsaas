@@ -63,6 +63,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     requestPasswordReset,
     resetPasswordWithToken,
     requestJoinWithInvitation,
+    requestSimpleEmployeeJoin,
     finalizeApprovedBoutiqueAccess,
     lockedUntil,
     authModalInitialTab,
@@ -89,16 +90,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [resendCooldown, setResendCooldown] = useState(0);
   const [twoFactorTimeRemaining, setTwoFactorTimeRemaining] = useState(600);
 
-  // Sync tab with external prop
+  // Sync tab with external prop whenever modal opens or tab changes
   useEffect(() => {
+    if (!isOpen) return;
     if (authModalInitialTab === 'register_boutique') {
       setActiveTab('register');
     } else if (authModalInitialTab === 'forgot') {
       setActiveTab('forgot');
     } else if (authModalInitialTab === 'join') {
       setActiveTab('join');
+    } else if (authModalInitialTab === 'email' || authModalInitialTab === 'roles' || authModalInitialTab === 'phone') {
+      setActiveTab('login');
     }
-  }, [authModalInitialTab]);
+  }, [isOpen, authModalInitialTab]);
 
   // Timer countdown for 2FA expiration
   useEffect(() => {
@@ -192,8 +196,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return false;
     }
   });
-  const [inviteApplicantName, setInviteApplicantName] = useState('');
-  const [inviteApplicantPhone, setInviteApplicantPhone] = useState('');
+  const [inviteApplicantName, setInviteApplicantName] = useState(() => {
+    try {
+      const raw = localStorage.getItem('modaflow_pending_employee_invite');
+      return raw ? JSON.parse(raw)?.name || '' : '';
+    } catch {
+      return '';
+    }
+  });
+  const [inviteApplicantPhone, setInviteApplicantPhone] = useState(() => {
+    try {
+      const raw = localStorage.getItem('modaflow_pending_employee_invite');
+      return raw ? JSON.parse(raw)?.phone || '' : '';
+    } catch {
+      return '';
+    }
+  });
   const [isSendingJoinRequest, setIsSendingJoinRequest] = useState(false);
   const [waitingInviteInfo, setWaitingInviteInfo] = useState<{
     code: string;
@@ -201,7 +219,25 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     storeName?: string;
     role?: UserRole;
     status: InvitationCodeLookup['status'];
-  } | null>(null);
+  } | null>(() => {
+    try {
+      const raw = localStorage.getItem('modaflow_pending_employee_invite');
+      if (!raw) return null;
+      const p = JSON.parse(raw);
+      if (p?.code) {
+        return {
+          code: p.code,
+          storeId: p.storeId,
+          storeName: p.storeName,
+          role: p.role,
+          status: 'awaiting_approval',
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
   const [inviteMsg, setInviteMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
   const effectiveAuthUid = firebaseUser?.uid || (isLoggedIn && currentUser.id !== 'guest' ? currentUser.id : null);
@@ -522,17 +558,26 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  // Handle Join Invitation Request
+  // Handle Simple Employee Join Request (Code + Nom + WhatsApp only — no store creation!)
   const handleJoinSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     setInviteMsg(null);
     setIsSendingJoinRequest(true);
     try {
-      const res = await requestJoinWithInvitation(inviteTokenInput, {
-        name: inviteApplicantName,
-        phone: inviteApplicantPhone,
-      });
+      const res = hasAuthenticatedAccount
+        ? await requestJoinWithInvitation(inviteTokenInput, {
+            name: inviteApplicantName,
+            phone: inviteApplicantPhone,
+          })
+        : await requestSimpleEmployeeJoin({
+            code: inviteTokenInput,
+            name: inviteApplicantName,
+            phone: inviteApplicantPhone,
+          });
       if (res.success && res.status === 'accepted') {
+        try {
+          localStorage.removeItem('modaflow_pending_employee_invite');
+        } catch {}
         setWaitingInviteInfo(
           res.invitationCode
             ? {
@@ -550,7 +595,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           url.searchParams.delete('invite');
           window.history.replaceState({}, '', url.toString());
         } catch {}
-        setTimeout(() => onClose(), 1000);
+        setTimeout(() => onClose(), 900);
       } else if (res.success && res.status === 'awaiting_approval') {
         setWaitingInviteInfo({
           code: res.invitationCode || normalizeInvitationCode(inviteTokenInput),
@@ -1310,9 +1355,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           {activeTab === 'join' && (
             <div className="space-y-4 max-w-md mx-auto">
               <div className="text-center mb-2">
-                <h3 className="text-lg font-black text-neutral-900">Rejoindre une boutique</h3>
+                <div className="w-11 h-11 rounded-2xl bg-neutral-950 text-white flex items-center justify-center mx-auto mb-2.5 shadow-xs">
+                  <Users className="w-5 h-5" />
+                </div>
+                <h3 className="text-lg font-black text-neutral-900">Espace Employé — Rejoindre</h3>
                 <p className="text-xs text-neutral-500 mt-1">
-                  Saisissez le code unique reçu sur WhatsApp. Votre accès sera activé dès validation par le propriétaire.
+                  Entrez simplement le code reçu de la boutique, votre nom et votre numéro WhatsApp. Aucune boutique à créer.
                 </p>
               </div>
 
@@ -1337,49 +1385,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
               )}
 
-              {!hasAuthenticatedAccount ? (
-                <div className="p-4 rounded-2xl bg-neutral-50 border border-neutral-200 space-y-3">
-                  {inviteTokenInput && (
-                    <div className="text-center p-2.5 bg-white rounded-xl border border-neutral-200">
-                      <span className="text-[10px] uppercase font-bold text-neutral-400 block">
-                        Code détecté
-                      </span>
-                      <span className="font-mono text-lg font-black tracking-widest text-neutral-900">
-                        {inviteTokenInput}
-                      </span>
-                    </div>
-                  )}
-                  <p className="text-xs text-neutral-700 text-center">
-                    Connectez-vous (E-mail ou Google) pour envoyer votre demande avec ce code.
-                  </p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setWantsJoinAfterAuth(true);
-                        setActiveTab('login');
-                      }}
-                      className="py-2.5 px-3 bg-neutral-950 text-white rounded-xl text-xs font-bold hover:bg-neutral-800 cursor-pointer"
-                    >
-                      Se connecter / Google
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('register')}
-                      className="py-2.5 px-3 border border-neutral-300 bg-white text-neutral-900 rounded-xl text-xs font-bold hover:bg-neutral-100 cursor-pointer"
-                    >
-                      Créer une boutique
-                    </button>
-                  </div>
-                </div>
-              ) : waitingInviteInfo?.status === 'awaiting_approval' ? (
+              {waitingInviteInfo?.status === 'awaiting_approval' ? (
                 <div className="p-5 rounded-2xl bg-amber-50 border border-amber-200 text-center space-y-3">
                   <div className="w-11 h-11 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
                     <Clock className="w-5 h-5" />
                   </div>
                   <div>
                     <h4 className="text-sm font-bold text-amber-950">
-                      En attente de validation
+                      En attente de validation du propriétaire
                     </h4>
                     <p className="text-xs text-amber-900 mt-1">
                       Votre demande pour rejoindre <strong>{waitingInviteInfo.storeName || 'la boutique'}</strong>
@@ -1387,7 +1400,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       <span className="font-mono font-bold">{waitingInviteInfo.code}</span> a bien été envoyée.
                     </p>
                     <p className="text-[11px] text-amber-800 mt-1">
-                      Dès que le propriétaire clique sur « Valider l'accès », cette fenêtre s'ouvrira automatiquement.
+                      Dès que le propriétaire clique sur « Valider l’accès », votre boutique s’ouvrira automatiquement ici.
                     </p>
                   </div>
                   <div className="flex items-center justify-center gap-2 pt-1">
@@ -1402,6 +1415,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        try {
+                          localStorage.removeItem('modaflow_pending_employee_invite');
+                        } catch {}
                         setWaitingInviteInfo(null);
                         setInviteMsg(null);
                       }}
@@ -1415,41 +1431,46 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <form onSubmit={handleJoinSubmit} className="space-y-3.5">
                   <div>
                     <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                      Code d'invitation WhatsApp *
+                      Code généré par la boutique *
                     </label>
                     <input
                       type="text"
                       required
+                      autoFocus
                       placeholder="Ex: MF-7K4P9X"
                       value={inviteTokenInput}
                       onChange={(e) => setInviteTokenInput(e.target.value.toUpperCase())}
-                      className="w-full px-3.5 py-2.5 text-sm font-mono font-bold tracking-widest uppercase text-center border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
+                      className="w-full px-3.5 py-3 text-base font-mono font-black tracking-widest uppercase text-center border-2 border-neutral-300 rounded-xl focus:border-neutral-950 focus:ring-2 focus:ring-neutral-900 focus:outline-none bg-neutral-50/70"
                     />
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                        Votre nom
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="Ex: Awa Ndiaye"
-                        value={inviteApplicantName}
-                        onChange={(e) => setInviteApplicantName(e.target.value)}
-                        className="w-full px-3 py-2 text-xs border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                        Votre numéro WhatsApp
-                      </label>
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                      Votre nom complet *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="Ex: Awa Ndiaye"
+                      value={inviteApplicantName}
+                      onChange={(e) => setInviteApplicantName(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-xs border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                      Votre numéro WhatsApp *
+                    </label>
+                    <div className="relative">
+                      <Phone className="w-4 h-4 text-neutral-400 absolute left-3 top-2.5" />
                       <input
                         type="tel"
+                        required
                         placeholder="+221 77 123 45 67"
                         value={inviteApplicantPhone}
                         onChange={(e) => setInviteApplicantPhone(e.target.value)}
-                        className="w-full px-3 py-2 text-xs font-mono border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
+                        className="w-full pl-9 pr-3 py-2.5 text-xs font-mono border border-neutral-300 rounded-xl focus:ring-2 focus:ring-neutral-900 focus:outline-none"
                       />
                     </div>
                   </div>
@@ -1457,10 +1478,29 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <button
                     type="submit"
                     disabled={isSendingJoinRequest}
-                    className="w-full py-2.5 bg-neutral-950 text-white text-xs font-bold rounded-xl hover:bg-neutral-800 transition-colors cursor-pointer disabled:opacity-50"
+                    className="w-full py-3 bg-neutral-950 text-white text-xs font-bold rounded-xl hover:bg-neutral-800 transition-colors cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
                   >
-                    {isSendingJoinRequest ? 'Envoi en cours...' : "Envoyer ma demande d'accès"}
+                    <span>{isSendingJoinRequest ? 'Connexion en cours...' : 'Rejoindre la boutique'}</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
                   </button>
+
+                  <div className="pt-2 border-t border-neutral-100 text-center space-y-1.5">
+                    <p className="text-[11px] text-neutral-500">
+                      Compte employé simple : accès direct à votre boutique sans création de boutique ni mot de passe.
+                    </p>
+                    {!hasAuthenticatedAccount && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWantsJoinAfterAuth(true);
+                          setActiveTab('login');
+                        }}
+                        className="text-[11px] font-semibold text-neutral-600 hover:text-neutral-950 underline cursor-pointer"
+                      >
+                        Déjà un compte ? Se connecter avec e-mail ou Google
+                      </button>
+                    )}
+                  </div>
                 </form>
               )}
             </div>

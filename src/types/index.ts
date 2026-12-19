@@ -113,6 +113,7 @@ export interface UserAccount {
   activeSessions?: UserSession[];
   storeIds?: string[];
   boutiqueId?: string;
+  isSimpleEmployee?: boolean;
   createdAt: string;
 }
 
