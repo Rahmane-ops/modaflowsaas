@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useStore } from '../context/StoreContext';
 import { 
   ROLE_LABELS, 
@@ -6,6 +6,7 @@ import {
   PERMISSION_LABELS 
 } from '../services/securityService';
 import { UserRole, PermissionKey, StoreInvitation } from '../types';
+import { ensureInvitationCodeLookupExists } from '../services/firestoreService';
 import {
   buildInvitationLink,
   buildInvitationWhatsAppUrl,
@@ -71,6 +72,21 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({ isOpen
   const [editPerms, setEditPerms] = useState<PermissionKey[]>([]);
   const [confirmRemoveMemberId, setConfirmRemoveMemberId] = useState<string | null>(null);
   const [teamFeedback, setTeamFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const backfilledIdsRef = useRef<Set<string>>(new Set());
+
+  // Auto-réparation silencieuse : garantit que tout code 'pending' généré par la boutique
+  // possède bien son index /invitation_codes/{code} dans Firestore (ex: anciennes invitations)
+  useEffect(() => {
+    if (!isOpen || !currentBoutique?.id) return;
+    const pendingForStore = invitations.filter(
+      (i) => i.storeId === currentBoutique.id && i.status === 'pending' && i.token
+    );
+    pendingForStore.forEach((inv) => {
+      if (backfilledIdsRef.current.has(inv.id)) return;
+      backfilledIdsRef.current.add(inv.id);
+      ensureInvitationCodeLookupExists(inv).catch(() => {});
+    });
+  }, [isOpen, currentBoutique?.id, invitations]);
 
   if (!isOpen) return null;
 

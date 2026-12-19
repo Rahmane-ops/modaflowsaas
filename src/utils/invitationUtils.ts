@@ -25,9 +25,56 @@ export const generateInvitationCode = (length = 6): string => {
 
 /**
  * Normalizes a user-entered invitation code for Firestore lookup.
+ * Strips invisible Unicode characters, WhatsApp formatting (*, _, ~, quotes),
+ * converts Unicode dashes to ASCII '-', removes whitespace, uppercases,
+ * and restores the hyphen in codes like 'MF7K4P9X' -> 'MF-7K4P9X'.
  */
 export const normalizeInvitationCode = (raw: string): string => {
-  return raw.trim().toUpperCase().replace(/\s+/g, '');
+  const cleaned = (raw || '')
+    .replace(/[\u200B-\u200D\u2060\uFEFF\u00A0]/g, '')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/[^a-zA-Z0-9\-]/g, '')
+    .toUpperCase();
+
+  // Restore missing hyphen for standard MF + 6-char codes (e.g. MF7K4P9X -> MF-7K4P9X)
+  if (/^MF[A-Z0-9]{6}$/.test(cleaned)) {
+    return `MF-${cleaned.slice(2)}`;
+  }
+  return cleaned;
+};
+
+/**
+ * Returns ordered candidate Firestore document IDs to check for a user-entered code
+ * (handles forgotten 'MF-' prefix, missing hyphen, or legacy tokens).
+ */
+export const getInvitationCodeCandidates = (raw: string): string[] => {
+  const candidates: string[] = [];
+  const pushUnique = (val: string) => {
+    const v = val.trim().toUpperCase();
+    if (v && v.length >= 4 && v.length <= 128 && /^[A-Z0-9_\-\.]+$/.test(v) && !candidates.includes(v)) {
+      candidates.push(v);
+    }
+  };
+
+  const normalized = normalizeInvitationCode(raw);
+  pushUnique(normalized);
+
+  // If user pasted only the 6-char body without 'MF-' prefix (e.g. '7K4P9X')
+  if (/^[A-Z0-9]{6}$/.test(normalized)) {
+    pushUnique(`MF-${normalized}`);
+  }
+  // Also try raw stripped of whitespace (for legacy non-MF tokens that keep underscores/dots)
+  const rawLegacy = (raw || '')
+    .replace(/[\u200B-\u200D\u2060\uFEFF\u00A0]/g, '')
+    .replace(/\s+/g, '')
+    .toUpperCase();
+  pushUnique(rawLegacy);
+  // Also try without hyphen if normalized has MF-
+  if (normalized.startsWith('MF-')) {
+    pushUnique(normalized.replace(/-/g, ''));
+  }
+
+  return candidates;
 };
 
 /**
@@ -91,11 +138,12 @@ export const buildInvitationWhatsAppUrl = (params: {
     ``,
     `Vous êtes invité(e) à rejoindre l'équipe de *${params.storeName}* sur ModaFlow en tant que *${roleLabel}*.`,
     ``,
-    `Votre code d'invitation unique : *${params.code}*`,
+    `*Votre code d'invitation unique :*`,
+    `${params.code}`,
     ``,
     `Pour rejoindre la boutique :`,
     `1. Ouvrez le lien : ${link}`,
-    `2. Entrez le code *${params.code}*, votre nom et votre numéro WhatsApp`,
+    `2. Entrez le code ${params.code}, votre nom et votre numéro WhatsApp`,
     `3. Envoyez votre demande (aucune création de boutique nécessaire)`,
     ``,
     `Dès validation par le propriétaire, votre accès s'ouvrira automatiquement.`,

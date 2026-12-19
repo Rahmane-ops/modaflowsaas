@@ -5329,14 +5329,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       (p) => !['store.billing', 'manage_subscription'].includes(p)
     );
 
+    if (!auth.currentUser) {
+      throw new Error("Session Firebase inactive. Veuillez vous reconnecter avant de générer un code d'invitation.");
+    }
+
     // Générer un code unique court adapté à WhatsApp (ex: MF-7K4P9X)
     let code = generateInvitationCode(6);
-    if (firebaseUser) {
-      for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
         const existing = await lookupInvitationCodeFromFirestore(code);
         if (!existing) break;
-        code = generateInvitationCode(6);
+      } catch {
+        break;
       }
+      code = generateInvitationCode(6);
     }
 
     const newInvitation: StoreInvitation = {
@@ -5702,19 +5708,31 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const uid = auth.currentUser.uid;
-    const lookup = await lookupInvitationCodeFromFirestore(cleanCode);
+    let lookup = null;
+    try {
+      lookup = await lookupInvitationCodeFromFirestore(rawCode, { throwOnTransportError: true });
+    } catch (lookupErr: any) {
+      const msg = String(lookupErr?.message || '');
+      return {
+        success: false,
+        message: msg.toLowerCase().includes('permission')
+          ? "Impossible de vérifier ce code actuellement (droits insuffisants ou session expirée). Rechargez la page et réessayez."
+          : "Impossible de joindre le serveur pour vérifier le code. Vérifiez votre connexion Internet et réessayez.",
+      };
+    }
     if (!lookup) {
       return {
         success: false,
-        message: "Code d'invitation introuvable ou supprimé. Vérifiez le code reçu sur WhatsApp.",
+        message: "Code d'invitation introuvable ou supprimé. Vérifiez le code reçu sur WhatsApp (ex: MF-7K4P9X).",
       };
     }
+    const matchedCode = lookup.code;
 
     if (isInvitationExpired(lookup.expiresAt) && lookup.status === 'pending') {
       return {
         success: false,
         status: 'expired',
-        invitationCode: cleanCode,
+        invitationCode: matchedCode,
         message: "Ce code d'invitation a expiré. Demandez un nouveau code au propriétaire.",
       };
     }
@@ -5732,7 +5750,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return {
           success: true,
           status: 'awaiting_approval',
-          invitationCode: cleanCode,
+          invitationCode: matchedCode,
           storeId: lookup.storeId,
           storeName: lookup.storeName,
           role: lookup.role,
@@ -5752,7 +5770,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return {
           success: true,
           status: 'accepted',
-          invitationCode: cleanCode,
+          invitationCode: matchedCode,
           storeId: lookup.storeId,
           storeName: lookup.storeName,
           role: lookup.role,
@@ -5798,7 +5816,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     try {
       await submitInvitationJoinRequestAtomic({
-        code: cleanCode,
+        code: matchedCode,
         invitationId: lookup.invitationId,
         requestedByUserId: uid,
         requestedByName: applicantName,
@@ -5812,7 +5830,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return {
           success: false,
           message:
-            "Demande refusée : si le propriétaire a renseigné une adresse e-mail précise, vous devez vous connecter avec cette même adresse.",
+            "Demande refusée : vérifiez que le code est toujours actif ou demandez un nouveau code au propriétaire.",
         };
       }
       return {
@@ -5824,7 +5842,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return {
       success: true,
       status: 'awaiting_approval',
-      invitationCode: cleanCode,
+      invitationCode: matchedCode,
       storeId: lookup.storeId,
       storeName: lookup.storeName,
       role: lookup.role,
@@ -5935,22 +5953,30 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         throw new Error('Impossible de créer votre accès employé. Réessayez.');
       }
 
+      // Forcer la propagation immédiate du jeton Firebase Auth vers Firestore
+      try {
+        await createdUser.getIdToken(true);
+      } catch {}
       updateProfile(createdUser, { displayName: cleanName }).catch(() => {});
 
-      const lookup = await lookupInvitationCodeFromFirestore(cleanCode);
+      const lookup = await lookupInvitationCodeFromFirestore(params.code, {
+        throwOnTransportError: true,
+      });
       if (!lookup) {
         await deleteUser(createdUser).catch(() => firebaseSignOut(auth).catch(() => {}));
         return {
           success: false,
-          message: "Code d'invitation introuvable ou supprimé. Vérifiez le code reçu sur WhatsApp.",
+          message: "Code d'invitation introuvable ou supprimé. Vérifiez le code reçu sur WhatsApp (ex: MF-7K4P9X).",
         };
       }
+      const matchedCode = lookup.code;
+
       if (isInvitationExpired(lookup.expiresAt) && lookup.status === 'pending') {
         await deleteUser(createdUser).catch(() => firebaseSignOut(auth).catch(() => {}));
         return {
           success: false,
           status: 'expired',
-          invitationCode: cleanCode,
+          invitationCode: matchedCode,
           message: "Ce code d'invitation a expiré. Demandez un nouveau code au propriétaire.",
         };
       }
@@ -5997,7 +6023,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const requestedAt = new Date().toISOString();
       await submitInvitationJoinRequestAtomic({
-        code: cleanCode,
+        code: matchedCode,
         invitationId: lookup.invitationId,
         requestedByUserId: createdUser.uid,
         requestedByName: cleanName,
@@ -6010,7 +6036,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         localStorage.setItem(
           'modaflow_pending_employee_invite',
           JSON.stringify({
-            code: cleanCode,
+            code: matchedCode,
             invitationId: lookup.invitationId,
             storeId: lookup.storeId,
             storeName: lookup.storeName,
@@ -6025,7 +6051,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return {
         success: true,
         status: 'awaiting_approval',
-        invitationCode: cleanCode,
+        invitationCode: matchedCode,
         storeId: lookup.storeId,
         storeName: lookup.storeName,
         role: lookup.role,

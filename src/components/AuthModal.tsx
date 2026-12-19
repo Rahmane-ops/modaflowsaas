@@ -597,8 +597,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         } catch {}
         setTimeout(() => onClose(), 900);
       } else if (res.success && res.status === 'awaiting_approval') {
+        const canonicalCode = res.invitationCode || normalizeInvitationCode(inviteTokenInput);
+        setInviteTokenInput(canonicalCode);
         setWaitingInviteInfo({
-          code: res.invitationCode || normalizeInvitationCode(inviteTokenInput),
+          code: canonicalCode,
           storeId: res.storeId,
           storeName: res.storeName,
           role: res.role,

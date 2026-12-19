@@ -16,6 +16,7 @@ import {
   Unsubscribe
 } from 'firebase/firestore';
 import { db, auth, handleFirestoreError, OperationType } from '../firebase';
+import { getInvitationCodeCandidates, normalizeInvitationCode } from '../utils/invitationUtils';
 import { 
   BoutiqueTenant, 
   ClothingItem, 
@@ -1605,30 +1606,76 @@ export const deleteStoreMemberFromFirestore = async (member: StoreMember): Promi
  * Save a StoreInvitation + its non-PII /invitation_codes/{code} lookup doc atomically
  */
 export const saveInvitationToFirestore = async (invitation: StoreInvitation): Promise<void> => {
-  if (!auth.currentUser) return;
+  if (!auth.currentUser) {
+    throw new Error(
+      "Session Firebase inactive. Veuillez vous reconnecter avant de générer un code d'invitation."
+    );
+  }
+  const cleanCode = invitation.token ? normalizeInvitationCode(invitation.token) : '';
+  const normalizedInvitation: StoreInvitation = cleanCode
+    ? { ...invitation, token: cleanCode }
+    : invitation;
+
   try {
     const batch = writeBatch(db);
-    const docRef = doc(db, 'store_invitations', invitation.id);
-    batch.set(docRef, sanitizeForFirestore(invitation), { merge: true });
+    const docRef = doc(db, 'store_invitations', normalizedInvitation.id);
+    batch.set(docRef, sanitizeForFirestore(normalizedInvitation), { merge: true });
 
-    if (invitation.token && invitation.status === 'pending') {
-      const cleanCode = invitation.token.trim().toUpperCase();
+    if (cleanCode && normalizedInvitation.status === 'pending') {
       const codeRef = doc(db, 'invitation_codes', cleanCode);
       const lookupDoc: InvitationCodeLookup = {
         code: cleanCode,
-        invitationId: invitation.id,
-        storeId: invitation.storeId,
-        storeName: invitation.storeName,
-        role: invitation.role,
+        invitationId: normalizedInvitation.id,
+        storeId: normalizedInvitation.storeId,
+        storeName: (normalizedInvitation.storeName || '').slice(0, 120),
+        role: normalizedInvitation.role,
         status: 'pending',
-        expiresAt: invitation.expiresAt,
+        expiresAt: normalizedInvitation.expiresAt,
       };
       batch.set(codeRef, lookupDoc);
     }
 
     await batch.commit();
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `store_invitations/${invitation.id}`);
+    handleFirestoreError(error, OperationType.WRITE, `store_invitations/${normalizedInvitation.id}`);
+  }
+};
+
+/**
+ * Backfill helper: guarantees that an existing pending StoreInvitation has its
+ * matching non-PII /invitation_codes/{code} lookup document in Firestore.
+ */
+export const ensureInvitationCodeLookupExists = async (
+  invitation: StoreInvitation
+): Promise<boolean> => {
+  if (!auth.currentUser || !invitation?.id || !invitation?.token) return false;
+  if (invitation.status !== 'pending') return false;
+  if (['owner', 'superadmin', 'platform_admin'].includes(invitation.role)) return false;
+
+  const cleanCode = normalizeInvitationCode(invitation.token);
+  if (!cleanCode || cleanCode.length < 4 || !/^[A-Z0-9_\-\.]+$/.test(cleanCode)) {
+    return false;
+  }
+
+  try {
+    const codeRef = doc(db, 'invitation_codes', cleanCode);
+    const snap = await getDoc(codeRef);
+    if (snap.exists()) return true;
+
+    const lookupDoc: InvitationCodeLookup = {
+      code: cleanCode,
+      invitationId: invitation.id,
+      storeId: invitation.storeId,
+      storeName: (invitation.storeName || '').slice(0, 120),
+      role: invitation.role,
+      status: 'pending',
+      expiresAt: invitation.expiresAt,
+    };
+    await setDoc(codeRef, lookupDoc);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore] Backfill invitation_codes notice:', err);
+    return false;
   }
 };
 
@@ -1644,8 +1691,10 @@ export const deleteInvitationFromFirestore = async (
     const batch = writeBatch(db);
     batch.delete(doc(db, 'store_invitations', invitationId));
     if (token) {
-      const cleanCode = token.trim().toUpperCase();
-      batch.delete(doc(db, 'invitation_codes', cleanCode));
+      const cleanCode = normalizeInvitationCode(token);
+      if (cleanCode) {
+        batch.delete(doc(db, 'invitation_codes', cleanCode));
+      }
     }
     await batch.commit();
   } catch (error) {
@@ -1654,22 +1703,60 @@ export const deleteInvitationFromFirestore = async (
 };
 
 /**
- * Get non-PII InvitationCodeLookup by exact code (no list enumeration allowed)
+ * Get non-PII InvitationCodeLookup by exact code (no list enumeration allowed).
+ * Retries normalized candidates (e.g. missing dash or MF- prefix) and refreshes
+ * the auth token once if a newly created user hits a transient permission-denied.
  */
 export const lookupInvitationCodeFromFirestore = async (
-  rawCode: string
+  rawCode: string,
+  options?: { throwOnTransportError?: boolean }
 ): Promise<InvitationCodeLookup | null> => {
-  if (!auth.currentUser) return null;
-  const cleanCode = rawCode.trim().toUpperCase().replace(/\s+/g, '');
-  if (!cleanCode) return null;
-  try {
-    const snap = await getDoc(doc(db, 'invitation_codes', cleanCode));
-    if (!snap.exists()) return null;
-    return { ...(snap.data() as InvitationCodeLookup), code: snap.id };
-  } catch (error) {
-    console.warn('[Firestore] Lookup invitation code notice:', error);
+  if (!auth.currentUser) {
+    if (options?.throwOnTransportError) {
+      throw new Error('Authentification Firebase requise pour vérifier le code.');
+    }
     return null;
   }
+  const candidates = getInvitationCodeCandidates(rawCode);
+  if (candidates.length === 0) return null;
+
+  let lastFatalError: any = null;
+  for (const candidate of candidates) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const snap = await getDoc(doc(db, 'invitation_codes', candidate));
+        if (snap.exists()) {
+          return { ...(snap.data() as InvitationCodeLookup), code: snap.id };
+        }
+        break; // Cleanly confirmed missing for this candidate ID
+      } catch (error: any) {
+        const errCode = String(error?.code || '');
+        const errMsg = String(error?.message || '').toLowerCase();
+        const isTransient =
+          errCode === 'permission-denied' ||
+          errCode === 'unavailable' ||
+          errMsg.includes('permission') ||
+          errMsg.includes('offline') ||
+          errMsg.includes('unavailable');
+
+        if (attempt === 0 && isTransient && auth.currentUser) {
+          try {
+            await auth.currentUser.getIdToken(true);
+          } catch {}
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+        lastFatalError = error;
+        console.warn(`[Firestore] Lookup invitation code (${candidate}) notice:`, error);
+        break;
+      }
+    }
+  }
+
+  if (lastFatalError && options?.throwOnTransportError) {
+    throw lastFatalError;
+  }
+  return null;
 };
 
 /**
@@ -1681,7 +1768,7 @@ export const subscribeToInvitationCode = (
   onError?: (err: any) => void
 ): Unsubscribe => {
   if (!auth.currentUser) return () => {};
-  const cleanCode = rawCode.trim().toUpperCase().replace(/\s+/g, '');
+  const cleanCode = normalizeInvitationCode(rawCode);
   if (!cleanCode) return () => {};
   try {
     return onSnapshot(
@@ -1720,7 +1807,7 @@ export const submitInvitationJoinRequestAtomic = async (params: {
   requestedAt: string;
 }): Promise<void> => {
   if (!auth.currentUser) throw new Error('Vous devez être connecté pour envoyer cette demande.');
-  const cleanCode = params.code.trim().toUpperCase().replace(/\s+/g, '');
+  const cleanCode = normalizeInvitationCode(params.code);
   try {
     const batch = writeBatch(db);
     batch.update(doc(db, 'invitation_codes', cleanCode), {
@@ -1770,7 +1857,7 @@ export const approveInvitationAtomic = async (
       approvedBy: approvedBy.slice(0, 120),
     });
     if (invitation.token) {
-      const cleanCode = invitation.token.trim().toUpperCase().replace(/\s+/g, '');
+      const cleanCode = normalizeInvitationCode(invitation.token);
       batch.update(doc(db, 'invitation_codes', cleanCode), {
         status: 'accepted',
         approvedAt,
@@ -1799,7 +1886,7 @@ export const rejectInvitationAtomic = async (
       rejectedBy: rejectedBy.slice(0, 120),
     });
     if (invitation.token) {
-      const cleanCode = invitation.token.trim().toUpperCase().replace(/\s+/g, '');
+      const cleanCode = normalizeInvitationCode(invitation.token);
       batch.update(doc(db, 'invitation_codes', cleanCode), {
         status: 'rejected',
         rejectedAt,
@@ -1819,9 +1906,9 @@ export const findInvitationByTokenFromFirestore = async (
   userEmail?: string | null
 ): Promise<StoreInvitation | null> => {
   if (!auth.currentUser) return null;
-  const cleanCode = token.trim().toUpperCase().replace(/\s+/g, '');
+  const cleanCode = normalizeInvitationCode(token);
   try {
-    const codeLookup = await lookupInvitationCodeFromFirestore(cleanCode);
+    const codeLookup = await lookupInvitationCodeFromFirestore(token);
     if (codeLookup?.invitationId) {
       const invSnap = await getDoc(doc(db, 'store_invitations', codeLookup.invitationId));
       if (invSnap.exists()) {
